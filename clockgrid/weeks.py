@@ -20,11 +20,17 @@ def week_start_for(day: date, start_weekday: int = 0) -> date:
     return day - timedelta(days=(day.weekday() - start_weekday) % 7)
 
 
+def day_bounds(start: date, end: date) -> tuple[int, int]:
+    """(start, end) epoch seconds from midnight on `start` to midnight on `end` (exclusive)."""
+    return (
+        int(datetime.combine(start, time.min).timestamp()),
+        int(datetime.combine(end, time.min).timestamp()),
+    )
+
+
 def week_bounds(week_start: date) -> tuple[int, int]:
     """Return (start, end) epoch seconds for the week, end exclusive."""
-    start = datetime.combine(week_start, time.min)
-    end = datetime.combine(week_start + timedelta(days=7), time.min)
-    return int(start.timestamp()), int(end.timestamp())
+    return day_bounds(week_start, week_start + timedelta(days=7))
 
 
 def overlap_seconds(start: int, end: int, range_start: int, range_end: int) -> int:
@@ -51,10 +57,14 @@ def format_clock(seconds: int) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}"
 
 
+def format_date_range(first: date, last: date) -> str:
+    """'Nov 23 – 29, 2026', with both days included."""
+    if first.year == last.year and first.month == last.month:
+        return f"{first:%b} {first.day} – {last.day}, {last.year}"
+    if first.year == last.year:
+        return f"{first:%b} {first.day} – {last:%b} {last.day}, {last.year}"
+    return f"{first:%b} {first.day}, {first.year} – {last:%b} {last.day}, {last.year}"
+
+
 def format_week_range(week_start: date) -> str:
-    end = week_start + timedelta(days=6)
-    if week_start.month == end.month:
-        return f"{week_start:%b} {week_start.day} – {end.day}, {end.year}"
-    if week_start.year == end.year:
-        return f"{week_start:%b} {week_start.day} – {end:%b} {end.day}, {end.year}"
-    return f"{week_start:%b} {week_start.day}, {week_start.year} – {end:%b} {end.day}, {end.year}"
+    return format_date_range(week_start, week_start + timedelta(days=6))

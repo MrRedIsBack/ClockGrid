@@ -1,17 +1,21 @@
-"""SQLite storage for goals, sessions, tallies and weekly target snapshots.
+"""SQLite storage for goals, sessions, tallies and per-period target snapshots.
 
 There are two kinds of goal:
 
 - time goals ("5 hours of AI a week"), tracked with timed sessions;
 - count goals ("6 LeetCode problems a week"), tracked with tallies.
 
-For both, the `target_minutes` column holds the weekly target in the goal's
-own unit: minutes for a time goal, items for a count goal. Weekly progress
-is reported in base units: seconds for time goals, items for count goals.
+Each goal also has a period: how often its target resets (daily, weekly,
+monthly, or every N days/weeks/months; see clockgrid.periods).
+
+The `target_minutes` column holds the target per period in the goal's own
+unit: minutes for a time goal, items for a count goal. Progress is reported
+in base units: seconds for time goals, items for count goals.
 
 Sessions and tallies are the raw record; everything else is derived from
-them. Each week also stores a snapshot of every goal's target, so that
-changing a target later does not rewrite how past weeks are judged.
+them. Each period also stores a snapshot of the goal's target (in the
+`weekly_targets` table, keyed by the period's first day), so that changing
+a target later does not rewrite how past periods are judged.
 """
 
 from __future__ import annotations
@@ -23,7 +27,8 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
-from clockgrid.weeks import format_duration, overlap_seconds, week_bounds, week_start_for
+from clockgrid import periods
+from clockgrid.weeks import day_bounds, format_duration, overlap_seconds, week_bounds, week_start_for
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS goals (
@@ -35,7 +40,9 @@ CREATE TABLE IF NOT EXISTS goals (
     sort_order     INTEGER NOT NULL DEFAULT 0,
     created_at     INTEGER NOT NULL,
     kind           TEXT    NOT NULL DEFAULT 'time' CHECK (kind IN ('time', 'count')),
-    unit           TEXT    NOT NULL DEFAULT ''   -- e.g. "problems", for count goals
+    unit           TEXT    NOT NULL DEFAULT '',  -- e.g. "problems", for count goals
+    period_unit    TEXT    NOT NULL DEFAULT 'week' CHECK (period_unit IN ('day', 'week', 'month')),
+    period_count   INTEGER NOT NULL DEFAULT 1 CHECK (period_count > 0)
 );
 
 CREATE TABLE IF NOT EXISTS tallies (
@@ -57,7 +64,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_start ON sessions(start_ts);
 
 CREATE TABLE IF NOT EXISTS weekly_targets (
     goal_id        INTEGER NOT NULL REFERENCES goals(id) ON DELETE CASCADE,
-    week_start     TEXT    NOT NULL,  -- ISO date of the week's first day
+    week_start     TEXT    NOT NULL,  -- ISO date of the period's first day (named from when all goals were weekly)
     target_minutes INTEGER NOT NULL,
     PRIMARY KEY (goal_id, week_start)
 );
@@ -98,10 +105,26 @@ class Goal:
     created_at: int = 0
     kind: str = TIME
     unit: str = ""
+    period_unit: str = periods.WEEK
+    period_count: int = 1
 
     @property
     def is_count(self) -> bool:
         return self.kind == COUNT
+
+    @property
+    def period_text(self) -> str:
+        """'Daily', 'Weekly', 'Monthly' or 'Every 2 weeks'."""
+        return periods.describe(self.period_unit, self.period_count)
+
+    @property
+    def anchor(self) -> date:
+        """Where multi-unit periods ("every 3 days") count from: the day the goal was created."""
+        return date.fromtimestamp(self.created_at) if self.created_at else date(2000, 1, 3)
+
+    def periods_noun(self, n: int) -> str:
+        """'week'/'weeks', 'day'/'days', ... to follow a number."""
+        return periods.noun(self.period_unit, self.period_count, n)
 
 
 def target_in_base_units(goal: Goal, target: int) -> int:
@@ -143,6 +166,8 @@ def _goal(row: sqlite3.Row) -> Goal:
         created_at=row["created_at"],
         kind=row["kind"],
         unit=row["unit"],
+        period_unit=row["period_unit"],
+        period_count=row["period_count"],
     )
 
 
@@ -167,6 +192,10 @@ class Database:
             with self.conn:
                 self.conn.execute("ALTER TABLE goals ADD COLUMN kind TEXT NOT NULL DEFAULT 'time'")
                 self.conn.execute("ALTER TABLE goals ADD COLUMN unit TEXT NOT NULL DEFAULT ''")
+        if columns and "period_unit" not in columns:  # added with daily/monthly/custom periods
+            with self.conn:
+                self.conn.execute("ALTER TABLE goals ADD COLUMN period_unit TEXT NOT NULL DEFAULT 'week'")
+                self.conn.execute("ALTER TABLE goals ADD COLUMN period_count INTEGER NOT NULL DEFAULT 1")
 
     def close(self) -> None:
         self.conn.close()
@@ -220,10 +249,14 @@ class Database:
         *,
         kind: str = TIME,
         unit: str = "",
-        week_start: date | None = None,
+        period_unit: str = periods.WEEK,
+        period_count: int = 1,
+        period_start: date | None = None,
         created_at: int | None = None,
     ) -> Goal:
-        """Add a goal. `target_minutes` is in minutes, or in items for a count goal."""
+        """Add a goal. `target_minutes` is the target per period, in minutes or
+        (for a count goal) items. `period_start` is the period the initial
+        target is recorded for; it defaults to the current one."""
         name = name.strip()
         if not name:
             raise ValueError("Goal name cannot be empty")
@@ -231,14 +264,15 @@ class Database:
             raise ValueError("Target must be greater than zero")
         if kind not in (TIME, COUNT):
             raise ValueError(f"Unknown goal kind: {kind}")
-        week_start = week_start or self.current_week_start()
+        if period_unit not in periods.UNITS or period_count < 1:
+            raise ValueError(f"Invalid period: every {period_count} {period_unit}")
         with self.conn:
             (next_order,) = self.conn.execute(
                 "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM goals"
             ).fetchone()
             cur = self.conn.execute(
-                "INSERT INTO goals (name, color, target_minutes, sort_order, created_at, kind, unit) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO goals (name, color, target_minutes, sort_order, created_at, kind, unit,"
+                " period_unit, period_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     name,
                     color,
@@ -247,11 +281,13 @@ class Database:
                     created_at if created_at is not None else _now(),
                     kind,
                     unit.strip() if kind == COUNT else "",
+                    period_unit,
+                    period_count,
                 ),
             )
-            goal_id = cur.lastrowid
-            self._set_week_target(goal_id, week_start, target_minutes)
-        return self.goal(goal_id)  # type: ignore[return-value]
+            goal = self.goal(cur.lastrowid)
+            self._set_target(goal.id, period_start or self.period_start_for(goal), target_minutes)
+        return goal  # type: ignore[return-value]
 
     def update_goal(
         self,
@@ -261,16 +297,18 @@ class Database:
         color: str,
         target_minutes: int,
         unit: str | None = None,
-        week_start: date | None = None,
+        period_start: date | None = None,
     ) -> None:
-        """Update a goal. A new target applies from the current week onwards.
-        A goal's kind (time or count) can't be changed once created."""
+        """Update a goal. A new target applies from the current period onwards.
+        A goal's kind (time or count) and period can't be changed once created."""
         name = name.strip()
         if not name:
             raise ValueError("Goal name cannot be empty")
         if target_minutes <= 0:
             raise ValueError("Target must be greater than zero")
-        week_start = week_start or self.current_week_start()
+        goal = self.goal(goal_id)
+        if goal is None:
+            return
         with self.conn:
             self.conn.execute(
                 "UPDATE goals SET name = ?, color = ?, target_minutes = ? WHERE id = ?",
@@ -280,7 +318,7 @@ class Database:
                 self.conn.execute(
                     "UPDATE goals SET unit = ? WHERE id = ? AND kind = ?", (unit.strip(), goal_id, COUNT)
                 )
-            self._set_week_target(goal_id, week_start, target_minutes)
+            self._set_target(goal_id, period_start or self.period_start_for(goal), target_minutes)
 
     def set_archived(self, goal_id: int, archived: bool, now: int | None = None) -> None:
         with self.conn:
@@ -296,7 +334,7 @@ class Database:
                 if goal:
                     self.conn.execute(
                         "INSERT OR IGNORE INTO weekly_targets VALUES (?, ?, ?)",
-                        (goal_id, self.current_week_start().isoformat(), goal.target_minutes),
+                        (goal_id, self.period_start_for(goal).isoformat(), goal.target_minutes),
                     )
 
     def reorder_goals(self, goal_ids: list[int]) -> None:
@@ -318,17 +356,30 @@ class Database:
         ).fetchone()
         return count
 
-    # ----------------------------------------------------- weekly targets
+    # ------------------------------------------------------------ periods
 
-    def _set_week_target(self, goal_id: int, week_start: date, target_minutes: int) -> None:
+    def period_start_for(self, goal: Goal, day: date | None = None) -> date:
+        """First day of the goal's period containing `day` (default: today)."""
+        return periods.period_start(
+            goal.period_unit, goal.period_count, day or date.today(), goal.anchor, self.week_start_day
+        )
+
+    def period_end_for(self, goal: Goal, start: date) -> date:
+        """First day after the goal's period starting on `start`."""
+        return periods.next_period_start(goal.period_unit, goal.period_count, start)
+
+    # ---------------------------------------------------- period targets
+
+    def _set_target(self, goal_id: int, period_start: date, target_minutes: int) -> None:
         self.conn.execute(
             "INSERT INTO weekly_targets (goal_id, week_start, target_minutes) VALUES (?, ?, ?) "
             "ON CONFLICT(goal_id, week_start) DO UPDATE SET target_minutes = excluded.target_minutes",
-            (goal_id, week_start.isoformat(), target_minutes),
+            (goal_id, period_start.isoformat(), target_minutes),
         )
 
     def snapshot_week(self, week_start: date) -> None:
-        """Record current targets for this week for any active goal missing one."""
+        """Record current targets, keyed by `week_start`, for any active goal
+        missing one. Only meaningful for weekly goals; see snapshot_current."""
         with self.conn:
             self.conn.execute(
                 "INSERT OR IGNORE INTO weekly_targets (goal_id, week_start, target_minutes) "
@@ -336,16 +387,24 @@ class Database:
                 (week_start.isoformat(),),
             )
 
-    def target_minutes_for_week(self, goal_id: int, week_start: date) -> int:
-        """The goal's target as it was during the given week.
+    def snapshot_current(self, today: date | None = None) -> None:
+        """Record each active goal's target for its current period, if missing."""
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO weekly_targets (goal_id, week_start, target_minutes) VALUES (?, ?, ?)",
+                [(g.id, self.period_start_for(g, today).isoformat(), g.target_minutes) for g in self.goals()],
+            )
 
-        Uses that week's snapshot, or the most recent earlier one if the app
-        was not opened that week, falling back to the current target.
+    def target_for_period(self, goal_id: int, period_start: date) -> int:
+        """The goal's target as it was during the period starting on `period_start`.
+
+        Uses that period's snapshot, or the most recent earlier one if the app
+        was not opened during it, falling back to the current target.
         """
         row = self.conn.execute(
             "SELECT target_minutes FROM weekly_targets "
             "WHERE goal_id = ? AND week_start <= ? ORDER BY week_start DESC LIMIT 1",
-            (goal_id, week_start.isoformat()),
+            (goal_id, period_start.isoformat()),
         ).fetchone()
         if row:
             return row["target_minutes"]
@@ -353,7 +412,7 @@ class Database:
         return goal.target_minutes if goal else 0
 
     def snapshot_range(self, goal_id: int) -> tuple[date, date] | None:
-        """First and last week that have a stored target for the goal."""
+        """First and last period start that have a stored target for the goal."""
         row = self.conn.execute(
             "SELECT MIN(week_start) AS first, MAX(week_start) AS last "
             "FROM weekly_targets WHERE goal_id = ?",
@@ -455,25 +514,28 @@ class Database:
         )
         return [_session(r) for r in rows]
 
-    def week_progress(self, week_start: date, now: int | None = None) -> dict[int, int]:
-        """Progress per goal id during the week: seconds for time goals,
+    def progress_between(self, start_ts: int, end_ts: int, now: int | None = None) -> dict[int, int]:
+        """Progress per goal id between two timestamps: seconds for time goals,
         items for count goals.
 
-        Sessions that cross the week boundary only count the part inside the
-        week, and a running session counts up to `now`.
+        Sessions that cross the boundaries only count the part inside them,
+        and a running session counts up to `now`.
         """
         now = now if now is not None else _now()
-        ws, we = week_bounds(week_start)
         totals: dict[int, int] = {}
-        for s in self.sessions_between(ws, we, now):
+        for s in self.sessions_between(start_ts, end_ts, now):
             end = s.end_ts if s.end_ts is not None else now
-            totals[s.goal_id] = totals.get(s.goal_id, 0) + overlap_seconds(s.start_ts, end, ws, we)
+            totals[s.goal_id] = totals.get(s.goal_id, 0) + overlap_seconds(s.start_ts, end, start_ts, end_ts)
         for row in self.conn.execute(
             "SELECT goal_id, SUM(amount) AS total FROM tallies WHERE ts >= ? AND ts < ? GROUP BY goal_id",
-            (ws, we),
+            (start_ts, end_ts),
         ):
             totals[row["goal_id"]] = totals.get(row["goal_id"], 0) + row["total"]
         return totals
+
+    def week_progress(self, week_start: date, now: int | None = None) -> dict[int, int]:
+        """Progress per goal id during the week starting on `week_start`."""
+        return self.progress_between(*week_bounds(week_start), now)
 
     # ------------------------------------------------------------ tallies
 
@@ -487,15 +549,15 @@ class Database:
                 (goal_id, now if now is not None else _now(), amount),
             )
 
-    def undo_tally(self, goal_id: int, week_start: date) -> bool:
-        """Remove the most recent tally for the goal in the given week.
-        Returns False if there was nothing to undo."""
-        ws, we = week_bounds(week_start)
+    def undo_tally(self, goal_id: int, start: date, end: date) -> bool:
+        """Remove the goal's most recent tally between the `start` and `end`
+        days (end exclusive). Returns False if there was nothing to undo."""
+        start_ts, end_ts = day_bounds(start, end)
         with self.conn:
             row = self.conn.execute(
                 "SELECT id FROM tallies WHERE goal_id = ? AND ts >= ? AND ts < ? "
                 "ORDER BY ts DESC, id DESC LIMIT 1",
-                (goal_id, ws, we),
+                (goal_id, start_ts, end_ts),
             ).fetchone()
             if row is None:
                 return False

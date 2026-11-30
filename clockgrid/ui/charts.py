@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
-
 from PySide6.QtCharts import (
     QBarCategoryAxis,
     QBarSeries,
@@ -17,8 +15,9 @@ from PySide6.QtCore import QMargins, QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPalette, QPen
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
+from clockgrid import periods
 from clockgrid.db import Goal, format_amount
-from clockgrid.stats import WeekResult
+from clockgrid.stats import PeriodResult
 from clockgrid.weeks import WEEKDAY_NAMES, format_duration
 
 
@@ -33,8 +32,8 @@ def _is_dark(widget: QWidget) -> bool:
     return widget.palette().color(QPalette.ColorRole.Window).lightness() < 128
 
 
-class WeeklyChart(QChartView):
-    """Bars for what was done each week, with the target as a dashed line.
+class PeriodChart(QChartView):
+    """Bars for what was done each period, with the target as a dashed line.
     Shows hours for time goals, or a plain count for a count goal."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -42,13 +41,15 @@ class WeeklyChart(QChartView):
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setMinimumHeight(260)
         self.setStyleSheet("background: transparent;")
-        self._results: list[WeekResult] = []
-        self._count_goal: Goal | None = None
+        self._results: list[PeriodResult] = []
+        self._goal: Goal | None = None
 
-    def set_data(self, results: list[WeekResult], color: str, count_goal: Goal | None = None) -> None:
-        """Pass `count_goal` when charting a count goal; otherwise values are seconds."""
+    def set_data(self, results: list[PeriodResult], color: str, goal: Goal | None = None) -> None:
+        """Chart one goal's periods, or with `goal=None` combined weekly time goals."""
         self._results = results
-        self._count_goal = count_goal
+        self._goal = goal
+        count_goal = goal if goal and goal.is_count else None
+        unit = goal.period_unit if goal else periods.WEEK
         scale = 1 if count_goal else 3600
         chart = QChart()
         chart.setBackgroundVisible(False)
@@ -71,9 +72,8 @@ class WeeklyChart(QChartView):
             bars.append(value)
             target_line.append(QPointF(i, target))
             top = max(top, value, target)
-            label = f"{r.week_start:%b} {r.week_start.day}"
-            labels.append(label + ("*" if not r.complete else ""))
-        # A one-week target line would be a single invisible point; widen it across the bar.
+            labels.append(periods.short_label(unit, r.start) + ("*" if not r.complete else ""))
+        # A one-period target line would be a single invisible point; widen it across the bar.
         if len(results) == 1:
             target_line.clear()
             t = results[0].target / scale
@@ -119,15 +119,16 @@ class WeeklyChart(QChartView):
             QToolTip.hideText()
             return
         r = self._results[index]
-        end = r.week_start + timedelta(days=6)
+        goal = self._goal
+        unit, count = (goal.period_unit, goal.period_count) if goal else (periods.WEEK, 1)
         state = "in progress" if not r.complete else ("✓ hit" if r.hit else "✗ missed")
-        if self._count_goal:
-            amount = f"{r.worked} of {format_amount(self._count_goal, r.target)}"
+        if goal and goal.is_count:
+            amount = f"{r.worked} of {format_amount(goal, r.target)}"
         else:
             amount = f"{format_duration(r.worked)} of {format_duration(r.target)}"
         QToolTip.showText(
             QCursor.pos(),
-            f"<b>{r.week_start:%b} {r.week_start.day} – {end:%b} {end.day}</b><br>"
+            f"<b>{periods.format_period(unit, count, r.start, r.end)}</b><br>"
             f"{amount} ({round(r.completion * 100)}%)<br>{state}",
             self,
         )

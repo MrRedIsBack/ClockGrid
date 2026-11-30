@@ -29,14 +29,14 @@ from clockgrid.ui.main_window import MainWindow  # noqa: E402
 OUT = ROOT / "docs" / "screenshots"
 WEEKS = 12
 
-# name, colour, weekly target (hours, or items for a count goal), unit (count goals only),
-# how much of the target is usually reached, preferred start hours, preferred weekdays (Mon = 0)
+# name, colour, target per period (hours, or items for a count goal), unit (count goals only),
+# period, how much of the target is usually reached, preferred start hours, preferred weekdays (Mon = 0)
 GOALS = [
-    ("C++ (learncpp.com)", "#4f8cff", 6, None, 1.05, [7, 19, 20], [0, 1, 2, 3, 4]),
-    ("Community moderation", "#27ae60", 4, None, 0.95, [12, 21], [0, 2, 4, 5, 6]),
-    ("Side project: ClockGrid", "#bb6bd9", 8, None, 0.82, [10, 14, 20], [5, 6, 6, 2]),
-    ("LeetCode", "#f2994a", 6, "problems", 0.8, [18, 19], [1, 3, 5, 6]),
-    ("Reading: CS:APP", "#eb5757", 3, None, 0.55, [8, 22], [0, 6, 6]),
+    ("C++ (learncpp.com)", "#4f8cff", 6, None, "week", 1.05, [7, 19, 20], [0, 1, 2, 3, 4]),
+    ("Community moderation", "#27ae60", 0.5, None, "day", 0.95, [12, 21], [0, 1, 2, 3, 4, 5, 6]),
+    ("Side project: ClockGrid", "#bb6bd9", 8, None, "week", 0.82, [10, 14, 20], [5, 6, 6, 2]),
+    ("LeetCode", "#f2994a", 6, "problems", "week", 0.8, [18, 19], [1, 3, 5, 6]),
+    ("Reading: CS:APP", "#eb5757", 12, None, "month", 0.55, [8, 22], [0, 6, 6]),
 ]
 
 
@@ -45,53 +45,52 @@ def ts(day: date, hour: int, minute: int = 0) -> int:
 
 
 def seed(db: Database, rng: random.Random) -> None:
-    current = db.current_week_start()
-    first = current - timedelta(days=7 * (WEEKS - 1))
+    today = date.today()
+    first = db.current_week_start() - timedelta(days=7 * (WEEKS - 1))
     created = ts(first, 9)
-    goals = []
-    for name, color, target, unit, rate, hrs, days in GOALS:
-        if unit:
-            goal = db.add_goal(name, color, target, kind="count", unit=unit, week_start=first, created_at=created)
-        else:
-            goal = db.add_goal(name, color, target * 60, week_start=first, created_at=created)
-        goals.append((goal, target, rate, hrs, days))
     now = int(time.time())
-    week_fraction = min(1.0, (now - ts(current, 0)) / (7 * 86400))
     busy: set[tuple[date, int]] = set()  # (day, hour) slots already used, to avoid overlaps
 
-    for i in range(WEEKS):
-        week = first + timedelta(days=7 * i)
-        db.snapshot_week(week)
-        is_current = week == current
-        for goal, target, rate, start_hours, days in goals:
+    goals = []
+    for name, color, target, unit, period, rate, start_hours, weekdays in GOALS:
+        if unit:
+            goal = db.add_goal(name, color, target, kind="count", unit=unit, period_unit=period, created_at=created)
+        else:
+            goal = db.add_goal(name, color, round(target * 60), period_unit=period, created_at=created)
+        goals.append(goal)
+
+        start = db.period_start_for(goal, first)
+        while start <= today:
+            end = db.period_end_for(goal, start)
+            days = [start + timedelta(days=i) for i in range((end - start).days)]
+            usable = [d for d in days if d.weekday() in weekdays and d >= first] or [d for d in days if d >= first]
+            # The current period is only partly done, in proportion to the time elapsed.
+            elapsed = min(1.0, max(0.0, (now - ts(start, 0)) / (ts(end, 0) - ts(start, 0))))
+            share = rate * rng.uniform(0.7, 1.35) * elapsed
             if goal.is_count:
-                done = round(target * rate * rng.uniform(0.6, 1.4) * (week_fraction if is_current else 1))
-                for _ in range(done):
-                    for _attempt in range(30):  # this week, only days that have already happened
-                        when = ts(week + timedelta(days=rng.randrange(7)), rng.choice(start_hours), rng.randint(0, 59))
-                        if when < now:
-                            db.add_tally(goal.id, now=when)
-                            break
-                continue
-            planned = target * 3600 * rate * rng.uniform(0.7, 1.35)
-            if is_current:
-                planned *= week_fraction
-            attempts = 0
-            while planned > 600 and attempts < 60:
-                attempts += 1
-                day = week + timedelta(days=rng.choice(days))
-                hour = rng.choice(start_hours)
-                length = int(min(planned, rng.choice([2700, 3600, 5400, 7200])))
-                slots = {(day, hour + k) for k in range(-(-length // 3600))}
-                start = ts(day, hour, rng.choice([0, 5, 10, 15]))
-                if slots & busy or start + length > now:
-                    continue
-                busy |= slots
-                db.add_session(goal.id, start, start + length)
-                planned -= length
+                for _ in range(round(target * share)):
+                    when = ts(rng.choice(usable), rng.choice(start_hours), rng.randint(0, 59))
+                    if when < now:
+                        db.add_tally(goal.id, now=when)
+            else:
+                planned = target * 3600 * share
+                for _attempt in range(80):
+                    if planned < 600:
+                        break
+                    day = rng.choice(usable)
+                    hour = rng.choice(start_hours)
+                    length = int(min(planned, rng.choice([1800, 2700, 3600, 5400, 7200])))
+                    slots = {(day, hour + k) for k in range(-(-length // 3600))}
+                    begin = ts(day, hour, rng.choice([0, 5, 10, 15]))
+                    if slots & busy or begin + length > now:
+                        continue
+                    busy |= slots
+                    db.add_session(goal.id, begin, begin + length)
+                    planned -= length
+            start = end
 
     # A timer running right now, to show the live state.
-    db.start_timer(goals[0][0].id, now=now - 47 * 60 - 12)
+    db.start_timer(goals[0].id, now=now - 47 * 60 - 12)
 
 
 def capture(app: QApplication, window: MainWindow, page: int, name: str, height: int) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import time
-from datetime import timedelta
+from datetime import date, timedelta
 
 from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QPainter, QPalette
@@ -82,7 +82,7 @@ class LeaderboardTab(QWidget):
         filters.addWidget(self.range_combo)
         filters.addStretch(1)
 
-        caption = QLabel("Ranked by the average % of each goal's weekly target you reach, counting finished weeks.")
+        caption = QLabel("Ranked by the average % of each goal's target you reach per day, week or month, counting finished periods.")
         caption.setEnabled(False)
         caption.setWordWrap(True)
 
@@ -137,10 +137,10 @@ class LeaderboardTab(QWidget):
         current = self.db.current_week_start()
         goals = self.db.goals()
         n_weeks = self.range_combo.currentData()
-        first_week = current - timedelta(days=7 * (n_weeks - 1)) if n_weeks else None
+        first_day = current - timedelta(days=7 * (n_weeks - 1)) if n_weeks else None
         results = {
-            gid: stats.since(rs, first_week)
-            for gid, rs in stats.weekly_results(self.db, goals, current, now).items()
+            gid: stats.since(rs, first_day)
+            for gid, rs in stats.period_results(self.db, goals, date.today(), now).items()
         }
         entries = stats.leaderboard(goals, results)
 
@@ -152,7 +152,7 @@ class LeaderboardTab(QWidget):
 
         scale = max(1.0, max(e.completion for e in entries))
         for row, e in enumerate(entries):
-            rank = QLabel(f"{row + 1}" if e.weeks else "–")
+            rank = QLabel(f"{row + 1}" if e.periods else "–")
             rank_font = rank.font()
             rank_font.setBold(True)
             rank_font.setPointSizeF(rank_font.pointSizeF() * 1.2)
@@ -178,11 +178,11 @@ class LeaderboardTab(QWidget):
             pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             pct.setMinimumWidth(56)
 
-            if e.weeks:
-                hits = round(e.hit_rate * e.weeks)
-                detail_text = f"hit {hits} of {e.weeks} week{'s' if e.weeks != 1 else ''}"
+            if e.periods:
+                hits = round(e.hit_rate * e.periods)
+                detail_text = f"hit {hits} of {e.periods} {e.goal.periods_noun(e.periods)}"
             else:
-                detail_text = "this week so far"
+                detail_text = "so far, first period"
             detail = QLabel(detail_text)
             detail.setEnabled(False)
             detail.setMinimumWidth(110)
@@ -194,9 +194,9 @@ class LeaderboardTab(QWidget):
 
     @staticmethod
     def _balance_text(entries: list[stats.LeaderEntry]) -> str:
-        ranked = [e for e in entries if e.weeks]
+        ranked = [e for e in entries if e.periods]
         if len(ranked) < 2:
-            return "Rankings fill in once your goals have a finished week."
+            return "Rankings fill in once your goals have a finished period."
         top, bottom = ranked[0], ranked[-1]
         gap = top.completion - bottom.completion
         if gap <= BALANCED_GAP:

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from clockgrid import periods
 from clockgrid.db import Goal, format_amount
 from clockgrid.weeks import format_clock, format_duration
 
@@ -176,6 +177,9 @@ class ClockCard(QFrame):
         header.addWidget(edit_button, 0, Qt.AlignmentFlag.AlignTop)
         header.addWidget(more_button, 0, Qt.AlignmentFlag.AlignTop)
 
+        self.period_label = QLabel()  # e.g. "Weekly · 3 days left"
+        self.period_label.setEnabled(False)
+
         self.ring = ProgressRing()
 
         self.time_label = QLabel()
@@ -213,6 +217,7 @@ class ClockCard(QFrame):
         layout.setContentsMargins(14, 12, 14, 14)
         layout.setSpacing(6)
         layout.addLayout(header)
+        layout.addWidget(self.period_label)
         layout.addWidget(self.ring)
         layout.addWidget(self.time_label)
         layout.addWidget(self.detail_label)
@@ -282,15 +287,16 @@ class ClockCard(QFrame):
             self.toggle_requested.emit(self.goal_id)
 
     def update_state(
-        self, goal: Goal, worked: int, target: int, running_since: int | None, now: int
+        self, goal: Goal, worked: int, target: int, running_since: int | None, now: int, period_end_ts: int
     ) -> None:
-        """`worked` and `target` are in the goal's base unit: seconds for a
-        time goal, items for a count goal."""
+        """`worked` and `target` are for the goal's current period, in its base
+        unit: seconds for a time goal, items for a count goal."""
         self._is_count = goal.is_count
         progress = worked / target if target else 0.0
         running = running_since is not None
 
         self.name_label.setText(goal.name)
+        self.period_label.setText(f"{goal.period_text} · {periods.time_left(period_end_ts, now)}")
         self.ring.set_values(progress, goal.color)
         self.undo_button.setVisible(goal.is_count)
         self.undo_button.setEnabled(goal.is_count and worked > 0)

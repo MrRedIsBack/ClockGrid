@@ -1,8 +1,9 @@
-"""History and statistics derived from sessions and weekly target snapshots.
+"""History and statistics derived from sessions, tallies and target snapshots.
 
-Only finished weeks count towards hit rates and averages; the current week
-is reported separately as "in progress" so a half-done week never reads as
-a miss.
+Every goal is judged per period: a day, a week, a month, or a custom length
+(see clockgrid.periods). Only finished periods count towards hit rates and
+averages; the current period is reported separately as "in progress" so a
+half-done period never reads as a miss.
 """
 
 from __future__ import annotations
@@ -12,20 +13,21 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 from clockgrid.db import Database, Goal, target_in_base_units
-from clockgrid.weeks import WEEKDAY_NAMES, format_duration, week_start_for
+from clockgrid.weeks import WEEKDAY_NAMES, day_bounds, format_duration
 
 EVEN_LAST_TWO_DAYS = 2 / 7  # share of time the last two days would get if spread evenly
 
 
 @dataclass(frozen=True)
-class WeekResult:
-    """One goal's week. `worked` and `target` are in the goal's base unit:
+class PeriodResult:
+    """One goal's period. `worked` and `target` are in the goal's base unit:
     seconds for a time goal, items for a count goal."""
 
-    week_start: date
+    start: date
+    end: date  # first day after the period
     worked: int
     target: int
-    complete: bool  # False for the week still in progress
+    complete: bool  # False for the period still in progress
 
     @property
     def completion(self) -> float:
@@ -38,8 +40,8 @@ class WeekResult:
 
 @dataclass(frozen=True)
 class Summary:
-    weeks_completed: int
-    weeks_hit: int
+    periods_completed: int
+    periods_hit: int
     avg_completion: float | None
     current_streak: int
     best_streak: int
@@ -47,22 +49,21 @@ class Summary:
 
     @property
     def hit_rate(self) -> float | None:
-        return self.weeks_hit / self.weeks_completed if self.weeks_completed else None
+        return self.periods_hit / self.periods_completed if self.periods_completed else None
 
 
-# ------------------------------------------------------------ week results
+# ---------------------------------------------------------- period results
 
 
-def tracked_weeks(db: Database, goal: Goal, current_week: date) -> list[date]:
-    """Weeks a goal was being tracked, oldest first.
+def tracked_periods(db: Database, goal: Goal, today: date) -> list[date]:
+    """Start days of the periods a goal was tracked in, oldest first.
 
     Starts at the earliest of: its first target snapshot, its creation, or
-    its first session. Ends at the current week, or for an archived goal at
-    the last week it had a target.
+    its first session or tally. Ends at the current period, or for an
+    archived goal at the last period it had a target.
     """
-    start_day = db.week_start_day
     snapshots = db.snapshot_range(goal.id)
-    candidates = [date.fromtimestamp(goal.created_at)] if goal.created_at else []
+    candidates = [goal.anchor] if goal.created_at else []
     if snapshots:
         candidates.append(snapshots[0])
     first_ts = db.first_activity_ts(goal.id)
@@ -70,96 +71,104 @@ def tracked_weeks(db: Database, goal: Goal, current_week: date) -> list[date]:
         candidates.append(date.fromtimestamp(first_ts))
     if not candidates:
         return []
-    first = week_start_for(min(candidates), start_day)
+    start = db.period_start_for(goal, min(candidates))
 
-    last = current_week
+    last = db.period_start_for(goal, today)
     if goal.archived and snapshots:
-        last = min(current_week, week_start_for(snapshots[1], start_day))
+        last = min(last, db.period_start_for(goal, snapshots[1]))
 
-    weeks = []
-    week = first
-    while week <= last:
-        weeks.append(week)
-        week += timedelta(days=7)
-    return weeks
+    starts = []
+    while start <= last:
+        starts.append(start)
+        start = db.period_end_for(goal, start)
+    return starts
 
 
-def weekly_results(
-    db: Database, goals: list[Goal], current_week: date, now: int
-) -> dict[int, list[WeekResult]]:
-    """Per-goal results for every week the goal was tracked, oldest first."""
-    progress_cache: dict[date, dict[int, int]] = {}
-    out: dict[int, list[WeekResult]] = {}
+def period_results(
+    db: Database, goals: list[Goal], today: date, now: int
+) -> dict[int, list[PeriodResult]]:
+    """Per-goal results for every period the goal was tracked in, oldest first."""
+    progress_cache: dict[tuple[date, date], dict[int, int]] = {}
+    out: dict[int, list[PeriodResult]] = {}
     for goal in goals:
         results = []
-        for week in tracked_weeks(db, goal, current_week):
-            if week not in progress_cache:
-                progress_cache[week] = db.week_progress(week, now)
+        for start in tracked_periods(db, goal, today):
+            end = db.period_end_for(goal, start)
+            if (start, end) not in progress_cache:
+                progress_cache[(start, end)] = db.progress_between(*day_bounds(start, end), now)
             results.append(
-                WeekResult(
-                    week_start=week,
-                    worked=progress_cache[week].get(goal.id, 0),
-                    target=target_in_base_units(goal, db.target_minutes_for_week(goal.id, week)),
-                    complete=week < current_week,
+                PeriodResult(
+                    start=start,
+                    end=end,
+                    worked=progress_cache[(start, end)].get(goal.id, 0),
+                    target=target_in_base_units(goal, db.target_for_period(goal.id, start)),
+                    complete=end <= today,
                 )
             )
         out[goal.id] = results
     return out
 
 
-def since(results: list[WeekResult], first_week: date | None) -> list[WeekResult]:
-    if first_week is None:
+def since(results: list[PeriodResult], first_day: date | None) -> list[PeriodResult]:
+    """Results for periods that overlap `first_day` or later."""
+    if first_day is None:
         return list(results)
-    return [r for r in results if r.week_start >= first_week]
+    return [r for r in results if r.end > first_day]
 
 
-def _by_week(results_by_goal: dict[int, list[WeekResult]]) -> list[tuple[date, list[WeekResult]]]:
-    by_week: dict[date, list[WeekResult]] = {}
+def combine(results_by_goal: dict[int, list[PeriodResult]]) -> list[PeriodResult]:
+    """Sum goals into one result per period (worked vs total target).
+
+    Only meaningful for goals that share a unit and a period, e.g. weekly
+    time goals.
+    """
+    by_period: dict[tuple[date, date], list[PeriodResult]] = {}
     for results in results_by_goal.values():
         for r in results:
-            by_week.setdefault(r.week_start, []).append(r)
-    return sorted(by_week.items())
-
-
-def combine(results_by_goal: dict[int, list[WeekResult]]) -> list[WeekResult]:
-    """Sum goals into one result per week (worked vs total target).
-
-    Only meaningful for goals that share a unit, so pass time goals only.
-    """
+            by_period.setdefault((r.start, r.end), []).append(r)
     return [
-        WeekResult(
-            week_start=week,
+        PeriodResult(
+            start=start,
+            end=end,
             worked=sum(r.worked for r in rs),
             target=sum(r.target for r in rs),
             complete=all(r.complete for r in rs),
         )
-        for week, rs in _by_week(results_by_goal)
+        for (start, end), rs in sorted(by_period.items())
     ]
 
 
 @dataclass(frozen=True)
-class WeekCompletion:
-    week_start: date
-    completion: float  # average across goals, so time and count goals mix fairly
-    complete: bool
+class Trend:
+    recent: float  # average completion over each goal's latest finished periods
+    before: float  # ... and over the same number of periods before those
 
 
-def weekly_completion(results_by_goal: dict[int, list[WeekResult]]) -> list[WeekCompletion]:
-    """Average completion across all goals for each week, oldest first."""
-    return [
-        WeekCompletion(week, sum(r.completion for r in rs) / len(rs), all(r.complete for r in rs))
-        for week, rs in _by_week(results_by_goal)
-    ]
+def trend(results_by_goal: dict[int, list[PeriodResult]]) -> Trend | None:
+    """Is completion going up or down? Compares each goal's latest finished
+    periods with the ones before, then averages across goals, so daily,
+    weekly and monthly goals all count equally."""
+    recents, befores = [], []
+    for results in results_by_goal.values():
+        done = [r for r in results if r.complete]
+        if len(done) < 4:
+            continue
+        n = min(4, len(done) // 2)
+        recents.append(sum(r.completion for r in done[-n:]) / n)
+        befores.append(sum(r.completion for r in done[-2 * n : -n]) / n)
+    if not recents:
+        return None
+    return Trend(sum(recents) / len(recents), sum(befores) / len(befores))
 
 
 # ---------------------------------------------------------------- summary
 
 
 def streaks(hits: list[bool], in_progress_hit: bool = False) -> tuple[int, int]:
-    """(current, best) run of consecutive hits over finished weeks.
+    """(current, best) run of consecutive hits over finished periods.
 
-    A week still in progress that is already hit extends the current streak;
-    one that isn't hit yet doesn't break it.
+    A period still in progress that is already hit extends the current
+    streak; one that isn't hit yet doesn't break it.
     """
     best = run = 0
     for hit in hits:
@@ -171,13 +180,13 @@ def streaks(hits: list[bool], in_progress_hit: bool = False) -> tuple[int, int]:
     return run, best
 
 
-def summarize(results: list[WeekResult]) -> Summary:
+def summarize(results: list[PeriodResult]) -> Summary:
     done = [r for r in results if r.complete]
     live = [r for r in results if not r.complete]
     current, best = streaks([r.hit for r in done], bool(live) and live[-1].hit)
     return Summary(
-        weeks_completed=len(done),
-        weeks_hit=sum(r.hit for r in done),
+        periods_completed=len(done),
+        periods_hit=sum(r.hit for r in done),
         avg_completion=sum(r.completion for r in done) / len(done) if done else None,
         current_streak=current,
         best_streak=best,
@@ -191,16 +200,16 @@ def summarize(results: list[WeekResult]) -> Summary:
 @dataclass(frozen=True)
 class LeaderEntry:
     goal: Goal
-    completion: float  # average share of the weekly target reached
-    weeks: int  # finished weeks averaged; 0 means only this week so far
+    completion: float  # average share of the target reached per period
+    periods: int  # finished periods averaged; 0 means only the current one so far
     hit_rate: float | None
 
 
-def leaderboard(goals: list[Goal], results_by_goal: dict[int, list[WeekResult]]) -> list[LeaderEntry]:
-    """Goals ranked by average completion of finished weeks, highest first.
+def leaderboard(goals: list[Goal], results_by_goal: dict[int, list[PeriodResult]]) -> list[LeaderEntry]:
+    """Goals ranked by average completion of finished periods, highest first.
 
-    Goals with no finished week yet are ranked after the rest, by how far
-    they are through the current week.
+    Goals with no finished period yet are ranked after the rest, by how far
+    they are through the current one.
     """
     entries = []
     for g in goals:
@@ -212,7 +221,7 @@ def leaderboard(goals: list[Goal], results_by_goal: dict[int, list[WeekResult]])
             entries.append(LeaderEntry(g, s.avg_completion, len(done), s.hit_rate))
         elif live:
             entries.append(LeaderEntry(g, live[-1].completion, 0, None))
-    entries.sort(key=lambda e: (e.weeks == 0, -e.completion))
+    entries.sort(key=lambda e: (e.periods == 0, -e.completion))
     return entries
 
 
@@ -300,50 +309,47 @@ def _b(text: str) -> str:
 
 def insights(
     summaries: dict[int, tuple[Goal, Summary]],
-    trend: list[WeekCompletion],
+    results_by_goal: dict[int, list[PeriodResult]],
     pat: Patterns,
     week_start_day: int,
 ) -> list[str]:
-    """Plain-language observations, as short HTML snippets.
-
-    `trend` is from weekly_completion(); `pat` covers time goals only.
-    """
+    """Plain-language observations, as short HTML snippets. `pat` covers time goals only."""
     out: list[str] = []
 
     rated = [(g, s) for g, s in summaries.values() if s.hit_rate is not None]
     if len(rated) == 1:
         g, s = rated[0]
         out.append(
-            f"You hit {_b(g.name)} in {s.weeks_hit} of {s.weeks_completed} finished weeks "
-            f"({_pct(s.hit_rate)}), reaching {_pct(s.avg_completion)} of the target on average."
+            f"You hit {_b(g.name)} in {s.periods_hit} of {s.periods_completed} finished "
+            f"{g.periods_noun(s.periods_completed)} ({_pct(s.hit_rate)}), "
+            f"reaching {_pct(s.avg_completion)} of the target on average."
         )
     elif len(rated) > 1:
         rated.sort(key=lambda gs: (gs[1].hit_rate, gs[1].avg_completion), reverse=True)
         g, s = rated[0]
         out.append(
-            f"You hit {_b(g.name)} most often: {s.weeks_hit} of {s.weeks_completed} weeks ({_pct(s.hit_rate)})."
+            f"You hit {_b(g.name)} most often: {s.periods_hit} of {s.periods_completed} "
+            f"{g.periods_noun(s.periods_completed)} ({_pct(s.hit_rate)})."
         )
         g, s = rated[-1]
         if s.hit_rate < rated[0][1].hit_rate:
             out.append(
-                f"{_b(g.name)} is the hardest to hit: {s.weeks_hit} of {s.weeks_completed} weeks "
-                f"({_pct(s.hit_rate)}), averaging {_pct(s.avg_completion)} of the target."
+                f"{_b(g.name)} is the hardest to hit: {s.periods_hit} of {s.periods_completed} "
+                f"{g.periods_noun(s.periods_completed)} ({_pct(s.hit_rate)}), "
+                f"averaging {_pct(s.avg_completion)} of the target."
             )
 
-    done = [r for r in trend if r.complete]
-    if len(done) >= 4:
-        n = min(4, len(done) // 2)
-        recent = sum(r.completion for r in done[-n:]) / n
-        before = sum(r.completion for r in done[-2 * n : -n]) / n
-        diff = round((recent - before) * 100)
+    t = trend(results_by_goal)
+    if t is not None:
+        diff = round((t.recent - t.before) * 100)
         if abs(diff) >= 5:
             direction = "up" if diff > 0 else "down"
             out.append(
-                f"Your last {n} weeks averaged {_pct(recent)} of target, "
-                f"{direction} from {_pct(before)} the {n} weeks before."
+                f"Lately you're reaching {_pct(t.recent)} of your targets, "
+                f"{direction} from {_pct(t.before)} before."
             )
         else:
-            out.append(f"You've been steady: about {_pct(recent)} of target over the last {2 * n} weeks.")
+            out.append(f"You've been steady: about {_pct(t.recent)} of your targets lately.")
 
     if pat.total:
         days = pat.weekday_totals()

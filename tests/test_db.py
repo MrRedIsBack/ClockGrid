@@ -19,7 +19,7 @@ def db():
 
 
 def add(db, name="AI", minutes=300):
-    return db.add_goal(name, "#4f8cff", minutes, week_start=WEEK)
+    return db.add_goal(name, "#4f8cff", minutes, period_start=WEEK)
 
 
 def test_add_goal_and_order(db):
@@ -37,9 +37,9 @@ def test_reorder_goals(db):
 
 def test_add_goal_validation(db):
     with pytest.raises(ValueError):
-        db.add_goal("  ", "#000", 60, week_start=WEEK)
+        db.add_goal("  ", "#000", 60, period_start=WEEK)
     with pytest.raises(ValueError):
-        db.add_goal("X", "#000", 0, week_start=WEEK)
+        db.add_goal("X", "#000", 0, period_start=WEEK)
 
 
 def test_starting_a_timer_stops_the_other(db):
@@ -98,11 +98,11 @@ def test_add_session_validation(db):
 def test_changing_target_keeps_past_weeks(db):
     a = add(db, minutes=300)
     db.snapshot_week(PREV_WEEK)
-    db.update_goal(a.id, name="AI", color="#fff", target_minutes=600, week_start=WEEK)
-    assert db.target_minutes_for_week(a.id, PREV_WEEK) == 300
-    assert db.target_minutes_for_week(a.id, WEEK) == 600
+    db.update_goal(a.id, name="AI", color="#fff", target_minutes=600, period_start=WEEK)
+    assert db.target_for_period(a.id, PREV_WEEK) == 300
+    assert db.target_for_period(a.id, WEEK) == 600
     # a later week the app was never opened in uses the latest known target
-    assert db.target_minutes_for_week(a.id, WEEK + timedelta(days=21)) == 600
+    assert db.target_for_period(a.id, WEEK + timedelta(days=21)) == 600
 
 
 def test_archiving_stops_its_running_timer(db):
@@ -134,7 +134,7 @@ def test_week_start_setting(db):
 
 
 def add_count(db, name="LeetCode", target=6, unit="problems"):
-    return db.add_goal(name, "#f2994a", target, kind="count", unit=unit, week_start=WEEK)
+    return db.add_goal(name, "#f2994a", target, kind="count", unit=unit, period_start=WEEK)
 
 
 def test_count_goal_fields(db):
@@ -164,10 +164,10 @@ def test_undo_tally_removes_latest_in_week(db):
     g = add_count(db)
     db.add_tally(g.id, now=WS + 10)
     db.add_tally(g.id, amount=2, now=WS + 20)
-    assert db.undo_tally(g.id, WEEK) is True
+    assert db.undo_tally(g.id, WEEK, WEEK + timedelta(days=7)) is True
     assert db.week_progress(WEEK, now=WE) == {g.id: 1}
-    assert db.undo_tally(g.id, WEEK) is True
-    assert db.undo_tally(g.id, WEEK) is False
+    assert db.undo_tally(g.id, WEEK, WEEK + timedelta(days=7)) is True
+    assert db.undo_tally(g.id, WEEK, WEEK + timedelta(days=7)) is False
 
 
 def test_first_activity_includes_tallies(db):
@@ -179,15 +179,15 @@ def test_first_activity_includes_tallies(db):
 
 def test_update_goal_changes_unit_only_for_count_goals(db):
     c, t = add_count(db), add(db, "AI")
-    db.update_goal(c.id, name="LC", color="#000", target_minutes=8, unit="katas", week_start=WEEK)
-    db.update_goal(t.id, name="AI", color="#000", target_minutes=60, unit="katas", week_start=WEEK)
+    db.update_goal(c.id, name="LC", color="#000", target_minutes=8, unit="katas", period_start=WEEK)
+    db.update_goal(t.id, name="AI", color="#000", target_minutes=60, unit="katas", period_start=WEEK)
     assert db.goal(c.id).unit == "katas" and db.goal(c.id).target_minutes == 8
     assert db.goal(t.id).unit == ""
 
 
 def test_unknown_kind_rejected(db):
     with pytest.raises(ValueError):
-        db.add_goal("X", "#000", 1, kind="distance", week_start=WEEK)
+        db.add_goal("X", "#000", 1, kind="distance", period_start=WEEK)
 
 
 def test_old_database_is_upgraded(tmp_path):
@@ -217,3 +217,65 @@ def test_format_amount():
     timed = Goal(2, "AI", "#000", 60, False, 0)
     assert format_amount(count, 4) == "4 problems"
     assert format_amount(timed, 3 * HOUR + 20 * 60) == "3h 20m"
+
+
+# -------------------------------------------------------------- periods
+
+
+def test_goal_period_fields_and_default(db):
+    weekly = add(db, "AI")
+    daily = db.add_goal("Anki", "#000", 20, period_unit="day")
+    assert (weekly.period_unit, weekly.period_count, weekly.period_text) == ("week", 1, "Weekly")
+    assert (daily.period_unit, daily.period_text) == ("day", "Daily")
+
+
+def test_invalid_period_rejected(db):
+    with pytest.raises(ValueError):
+        db.add_goal("X", "#000", 1, period_unit="year")
+    with pytest.raises(ValueError):
+        db.add_goal("X", "#000", 1, period_count=0)
+
+
+def test_target_recorded_for_the_goals_own_period(db):
+    g = db.add_goal("Reading", "#000", 600, period_unit="month")
+    start = db.period_start_for(g)
+    assert start.day == 1
+    assert db.target_for_period(g.id, start) == 600
+    db.update_goal(g.id, name="Reading", color="#000", target_minutes=900)
+    assert db.target_for_period(g.id, start) == 900
+
+
+def test_snapshot_current_uses_each_goals_period(db):
+    from datetime import date as d
+
+    monthly = db.add_goal("M", "#000", 60, period_unit="month", period_start=d(2026, 10, 1))
+    daily = db.add_goal("D", "#000", 60, period_unit="day", period_start=d(2026, 10, 1))
+    db.snapshot_current(today=d(2026, 11, 18))
+    assert db.snapshot_range(monthly.id) == (d(2026, 10, 1), d(2026, 11, 1))
+    assert db.snapshot_range(daily.id) == (d(2026, 10, 1), d(2026, 11, 18))
+
+
+def test_progress_between(db):
+    g = add(db)
+    db.add_session(g.id, WS, WS + 2 * HOUR)
+    assert db.progress_between(WS + HOUR, WS + 10 * HOUR, now=WE) == {g.id: HOUR}
+
+
+def test_old_database_gets_period_columns(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript(
+        "CREATE TABLE goals (id INTEGER PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL,"
+        " target_minutes INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0,"
+        " sort_order INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,"
+        " kind TEXT NOT NULL DEFAULT 'time', unit TEXT NOT NULL DEFAULT '');"
+        "INSERT INTO goals (name, color, target_minutes, created_at) VALUES ('AI', '#fff', 300, 0);"
+    )
+    old.commit()
+    old.close()
+    d = Database(path)
+    (g,) = d.goals()
+    assert (g.period_unit, g.period_count) == ("week", 1)
+    d.close()

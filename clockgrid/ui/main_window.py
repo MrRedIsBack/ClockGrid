@@ -24,13 +24,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from clockgrid import periods
 from clockgrid.db import Database, Goal, target_in_base_units
 from clockgrid.ui.clock_card import CARD_MIME, CARD_WIDTH, ClockCard
 from clockgrid.ui.dialogs import DEFAULT_COLORS, GoalDialog, SessionsDialog, SettingsDialog
 from clockgrid.ui.history_tab import HistoryTab
 from clockgrid.ui.leaderboard_tab import LeaderboardTab
 from clockgrid.ui.stats_tab import StatsTab
-from clockgrid.weeks import format_clock, format_duration, format_week_range
+from clockgrid.weeks import day_bounds, format_clock, format_duration
 
 GRID_SPACING = 16
 SIDEBAR_WIDTH = 200
@@ -101,7 +102,7 @@ class MainWindow(QMainWindow):
         self.goals: list[Goal] = []
         self.cards: dict[int, ClockCard] = {}
         self._columns = 0
-        self._week: date | None = None
+        self._today: date | None = None
 
         self.setWindowTitle("ClockGrid")
         self.resize(1100, 700)
@@ -229,7 +230,7 @@ class MainWindow(QMainWindow):
 
         self.nav = QButtonGroup(self)
         self.nav.setExclusive(True)
-        for index, text in enumerate(["This week", "Leaderboard", "History", "Stats"]):
+        for index, text in enumerate(["Goals", "Leaderboard", "History", "Stats"]):
             b = button(text)
             b.setCheckable(True)
             self.nav.addButton(b, index)
@@ -346,27 +347,31 @@ class MainWindow(QMainWindow):
 
     def refresh(self) -> None:
         now = int(time.time())
-        week = self.db.current_week_start()
-        if week != self._week:  # first run, new week, or week-start setting changed
-            self.db.snapshot_week(week)
-            self._week = week
+        today = date.today()
+        if today != self._today:  # first run or a new day: record targets for any new periods
+            self.db.snapshot_current(today)
+            self._today = today
 
-        progress = self.db.week_progress(week, now)
         running = self.db.running_session()
-        total_worked = total_target = 0  # timed goals only; counts don't add up with hours
+        progress_cache: dict[tuple[date, date], dict[int, int]] = {}
+        week_worked = week_target = 0  # weekly timed goals only; hours, days and counts don't add up
         for goal in self.goals:
-            target = target_in_base_units(goal, self.db.target_minutes_for_week(goal.id, week))
-            worked = progress.get(goal.id, 0)
-            if not goal.is_count:
-                total_worked += worked
-                total_target += target
+            start = self.db.period_start_for(goal, today)
+            end = self.db.period_end_for(goal, start)
+            if (start, end) not in progress_cache:
+                progress_cache[(start, end)] = self.db.progress_between(*day_bounds(start, end), now)
+            target = target_in_base_units(goal, self.db.target_for_period(goal.id, start))
+            worked = progress_cache[(start, end)].get(goal.id, 0)
+            if not goal.is_count and (goal.period_unit, goal.period_count) == (periods.WEEK, 1):
+                week_worked += worked
+                week_target += target
             since = running.start_ts if running and running.goal_id == goal.id else None
-            self.cards[goal.id].update_state(goal, worked, target, since, now)
+            self.cards[goal.id].update_state(goal, worked, target, since, now, day_bounds(start, end)[1])
 
-        self.week_label.setText(f"This week · {format_week_range(week)}")
+        self.week_label.setText(f"Today · {today:%A}, {today:%B} {today.day}")
         self.total_label.setText(
-            f"Total {format_duration(total_worked)} / {format_duration(total_target)}"
-            if total_target
+            f"Weekly time goals: {format_duration(week_worked)} / {format_duration(week_target)}"
+            if week_target
             else ""
         )
 
@@ -391,15 +396,26 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def undo_tally(self, goal_id: int) -> None:
-        self.db.undo_tally(goal_id, self.db.current_week_start())
+        goal = self.db.goal(goal_id)
+        if goal:
+            start = self.db.period_start_for(goal)
+            self.db.undo_tally(goal_id, start, self.db.period_end_for(goal, start))
         self.refresh()
 
     def add_goal(self) -> None:
         count = len(self.db.goals(include_archived=True))
         dlg = GoalDialog(self, default_color=DEFAULT_COLORS[count % len(DEFAULT_COLORS)])
         if dlg.exec():
-            name, color, target, kind, unit = dlg.values()
-            self.db.add_goal(name, color, target, kind=kind, unit=unit)
+            spec = dlg.values()
+            self.db.add_goal(
+                spec.name,
+                spec.color,
+                spec.target,
+                kind=spec.kind,
+                unit=spec.unit,
+                period_unit=spec.period_unit,
+                period_count=spec.period_count,
+            )
             self.reload_goals()
 
     def edit_goal(self, goal_id: int) -> None:
@@ -408,9 +424,13 @@ class MainWindow(QMainWindow):
             return
         dlg = GoalDialog(self, goal=goal)
         if dlg.exec():
-            name, color, target, _kind, unit = dlg.values()
+            spec = dlg.values()
             self.db.update_goal(
-                goal_id, name=name, color=color, target_minutes=target, unit=unit if goal.is_count else None
+                goal_id,
+                name=spec.name,
+                color=spec.color,
+                target_minutes=spec.target,
+                unit=spec.unit if goal.is_count else None,
             )
             self.reload_goals()
 
@@ -462,5 +482,6 @@ class MainWindow(QMainWindow):
         dlg = SettingsDialog(self, self.db.week_start_day)
         if dlg.exec():
             self.db.week_start_day = dlg.week_start_day()
+            self._today = None  # weekly periods moved: record targets for them
             self.refresh()
             self._refresh_current_tab()

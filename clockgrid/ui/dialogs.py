@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from datetime import timedelta
 
 from PySide6.QtCore import QDateTime, Qt
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from clockgrid import periods
 from clockgrid.db import COUNT, TIME, Database, Goal, Session
 from clockgrid.ui.clock_card import ProgressRing
 from clockgrid.weeks import WEEKDAY_NAMES, format_duration, format_week_range, week_bounds
@@ -46,8 +48,17 @@ def _buttons(dialog: QDialog, ok_handler) -> QDialogButtonBox:
     return box
 
 
-HOUR_PRESETS = [1, 3, 5, 10, 20]
-COUNT_PRESETS = [1, 3, 5, 7, 10]
+# One-click targets, suited to how often the goal repeats.
+HOUR_PRESETS = {
+    periods.DAY: [0.25, 0.5, 1, 2, 3],
+    periods.WEEK: [1, 3, 5, 10, 20],
+    periods.MONTH: [5, 10, 20, 40, 80],
+}
+COUNT_PRESETS = {
+    periods.DAY: [1, 2, 3, 5, 10],
+    periods.WEEK: [1, 3, 5, 7, 10],
+    periods.MONTH: [1, 2, 4, 10, 20],
+}
 
 GOAL_DIALOG_STYLE = """
 QPushButton#Chip, QPushButton#Kind {
@@ -76,6 +87,20 @@ def _chip(text: str, object_name: str = "Chip") -> QPushButton:
     return chip
 
 
+@dataclass(frozen=True)
+class GoalSpec:
+    """What the goal dialog returns. `target` is minutes for a time goal and
+    items for a count goal, per period."""
+
+    name: str
+    color: str
+    target: int
+    kind: str
+    unit: str
+    period_unit: str
+    period_count: int
+
+
 class GoalDialog(QDialog):
     """Create or edit a goal, with a live preview of its clock.
 
@@ -97,7 +122,7 @@ class GoalDialog(QDialog):
         title_font.setPointSizeF(title_font.pointSizeF() * 1.5)
         title_font.setBold(True)
         title.setFont(title_font)
-        subtitle = QLabel("What do you want to get done each week?")
+        subtitle = QLabel("What do you want to get done, and how often?")
         subtitle.setEnabled(False)
 
         # Live preview of the clock
@@ -135,6 +160,42 @@ class GoalDialog(QDialog):
         kind_row.addWidget(self.count_kind)
         kind_row.addStretch(1)
 
+        # How often the target resets: daily, weekly, monthly or a custom length
+        self.repeat_group = QButtonGroup(self)
+        repeat_row = QHBoxLayout()
+        repeat_row.setSpacing(6)
+        self.repeat_buttons: dict[str, QPushButton] = {}
+        for key, text in [(periods.DAY, "Daily"), (periods.WEEK, "Weekly"), (periods.MONTH, "Monthly"), ("custom", "Custom")]:
+            button = _chip(text, "Kind")
+            button.setCheckable(True)
+            self.repeat_group.addButton(button)
+            self.repeat_buttons[key] = button
+            repeat_row.addWidget(button)
+        repeat_row.addStretch(1)
+        self.every_spin = QSpinBox()
+        self.every_spin.setRange(1, 365)
+        self.every_spin.setMinimumHeight(30)
+        self.every_unit = QComboBox()
+        for unit in periods.UNITS:
+            self.every_unit.addItem(f"{unit}s", unit)
+        self.every_unit.setMinimumHeight(30)
+        self.custom_row = QWidget()
+        custom_layout = QHBoxLayout(self.custom_row)
+        custom_layout.setContentsMargins(0, 0, 0, 0)
+        custom_layout.addWidget(QLabel("Every"))
+        custom_layout.addWidget(self.every_spin)
+        custom_layout.addWidget(self.every_unit)
+        custom_layout.addStretch(1)
+        unit, count = (goal.period_unit, goal.period_count) if goal else (periods.WEEK, 1)
+        self.every_spin.setValue(count if count > 1 else 2)
+        self.every_unit.setCurrentIndex(self.every_unit.findData(unit))
+        self.repeat_buttons[unit if count == 1 else "custom"].setChecked(True)
+        if goal:  # changing the period would muddle the goal's history
+            for button in self.repeat_buttons.values():
+                button.setEnabled(False)
+            self.every_spin.setEnabled(False)
+            self.every_unit.setEnabled(False)
+
         # Name
         self.name_edit = QLineEdit(goal.name if goal else "")
         self.name_edit.setMaxLength(60)
@@ -142,7 +203,7 @@ class GoalDialog(QDialog):
 
         # Weekly target: hours for time goals...
         self.hours_spin = QDoubleSpinBox()
-        self.hours_spin.setRange(0.25, 168)
+        self.hours_spin.setRange(0.25, 9999)
         self.hours_spin.setSingleStep(0.5)
         self.hours_spin.setDecimals(2)
         self.hours_spin.setSuffix(" h")
@@ -157,9 +218,9 @@ class GoalDialog(QDialog):
         hours_row.addStretch(1)
         hour_presets = QHBoxLayout()
         hour_presets.setSpacing(6)
-        for hours in HOUR_PRESETS:
-            chip = _chip(f"{hours}h")
-            chip.clicked.connect(lambda _=False, h=hours: self.hours_spin.setValue(h))
+        self.hour_chips = [_chip("") for _ in HOUR_PRESETS[periods.WEEK]]
+        for chip in self.hour_chips:
+            chip.clicked.connect(lambda _=False, c=chip: self.hours_spin.setValue(c.property("value")))
             hour_presets.addWidget(chip)
         hour_presets.addStretch(1)
         time_page = QWidget()
@@ -187,9 +248,9 @@ class GoalDialog(QDialog):
         count_row.addWidget(self.count_per_day)
         count_presets = QHBoxLayout()
         count_presets.setSpacing(6)
-        for n in COUNT_PRESETS:
-            chip = _chip(str(n))
-            chip.clicked.connect(lambda _=False, v=n: self.count_spin.setValue(v))
+        self.count_chips = [_chip("") for _ in COUNT_PRESETS[periods.WEEK]]
+        for chip in self.count_chips:
+            chip.clicked.connect(lambda _=False, c=chip: self.count_spin.setValue(c.property("value")))
             count_presets.addWidget(chip)
         count_presets.addStretch(1)
         count_page = QWidget()
@@ -230,7 +291,12 @@ class GoalDialog(QDialog):
         fields.addWidget(_section("Name"))
         fields.addWidget(self.name_edit)
         fields.addSpacing(10)
-        fields.addWidget(_section("Weekly target"))
+        fields.addWidget(_section("Repeats"))
+        fields.addLayout(repeat_row)
+        fields.addWidget(self.custom_row)
+        fields.addSpacing(10)
+        self.target_title = _section("Target")
+        fields.addWidget(self.target_title)
         fields.addWidget(self.target_pages)
         fields.addSpacing(10)
         fields.addWidget(_section("Colour"))
@@ -259,7 +325,10 @@ class GoalDialog(QDialog):
         layout.addSpacing(14)
         layout.addLayout(body)
         if goal:
-            note = QLabel("A new target applies from this week on; past weeks keep their old target.")
+            note = QLabel(
+                "A new target applies from the current period on; past periods keep their old target. "
+                "The type and how often it repeats can't be changed."
+            )
             note.setWordWrap(True)
             note.setEnabled(False)
             layout.addWidget(note)
@@ -271,12 +340,25 @@ class GoalDialog(QDialog):
         self.hours_spin.valueChanged.connect(self._update)
         self.count_spin.valueChanged.connect(self._update)
         self.unit_edit.textChanged.connect(self._update)
+        self.repeat_group.buttonClicked.connect(self._update)
+        self.every_spin.valueChanged.connect(self._update)
+        self.every_unit.currentIndexChanged.connect(self._update)
         self.name_edit.setFocus()
         self._update()
 
     @property
     def is_count(self) -> bool:
         return self.count_kind.isChecked()
+
+    @property
+    def period(self) -> tuple[str, int]:
+        """(unit, count) of the chosen repeat, e.g. ("week", 1) or ("day", 3)."""
+        if self.repeat_buttons["custom"].isChecked():
+            return self.every_unit.currentData(), self.every_spin.value()
+        for unit in periods.UNITS:
+            if self.repeat_buttons[unit].isChecked():
+                return unit, 1
+        return periods.WEEK, 1
 
     @staticmethod
     def _swatch(color: str | None) -> QPushButton:
@@ -319,21 +401,36 @@ class GoalDialog(QDialog):
 
     def _update(self, *_args) -> None:
         name = self.name_edit.text().strip()
+        unit, count = self.period
+        days = periods.approx_days(unit, count)
+        per = periods.per(unit, count)
+        self.custom_row.setVisible(self.repeat_buttons["custom"].isChecked())
+        self.target_title.setText(f"Target {per}")
+        # Presets scale with the period: e.g. 15m-3h for daily goals, 5h-80h for monthly ones.
+        preset_unit = unit if count == 1 else (periods.MONTH if days >= 28 else periods.WEEK if days >= 7 else periods.DAY)
+        for chip, hours in zip(self.hour_chips, HOUR_PRESETS[preset_unit]):
+            chip.setProperty("value", hours)
+            chip.setText(format_duration(round(hours * 3600)))
+        for chip, n in zip(self.count_chips, COUNT_PRESETS[preset_unit]):
+            chip.setProperty("value", n)
+            chip.setText(str(n))
         self.target_pages.setCurrentIndex(1 if self.is_count else 0)
         if self.is_count:
             self.name_edit.setPlaceholderText("e.g. LeetCode")
             n = self.count_spin.value()
-            unit = self.unit_edit.text().strip()
+            item = self.unit_edit.text().strip()
             self.preview.center_text = str(n)
-            self.preview_name.setText(f"{name or 'Your goal'}\n{n} {unit or 'items'} a week")
-            per_day = n / 7
-            self.count_per_day.setText(f"≈ {per_day:.1f} a day" if per_day < 10 else f"≈ {round(per_day)} a day")
+            self.preview_name.setText(f"{name or 'Your goal'}\n{n} {item or 'items'} {per}")
+            per_day = n / days
+            self.count_per_day.setText(
+                "" if days <= 1 else f"≈ {per_day:.1f} a day" if per_day < 10 else f"≈ {round(per_day)} a day"
+            )
         else:
             self.name_edit.setPlaceholderText("e.g. C++ (learncpp.com)")
             hours = self.hours_spin.value()
             self.preview.center_text = format_duration(round(hours * 3600))
-            self.preview_name.setText(name or "Your goal")
-            self.hours_per_day.setText(f"≈ {format_duration(round(hours * 3600 / 7))} a day")
+            self.preview_name.setText(f"{name or 'Your goal'}\n{per}")
+            self.hours_per_day.setText("" if days <= 1 else f"≈ {format_duration(round(hours * 3600 / days))} a day")
         self.preview.set_values(0.65, self.color.name())
         self.ok_button.setEnabled(bool(name))
         self.ok_button.setStyleSheet(
@@ -342,14 +439,15 @@ class GoalDialog(QDialog):
             "QPushButton:disabled { background: rgba(127, 127, 127, 0.3); color: rgba(255, 255, 255, 0.6); }"
         )
 
-    def values(self) -> tuple[str, str, int, str, str]:
-        """(name, colour, target, kind, unit). The target is in minutes for a
-        time goal and in items for a count goal."""
+    def values(self) -> GoalSpec:
         name = self.name_edit.text().strip()
+        period_unit, period_count = self.period
         if self.is_count:
             unit = self.unit_edit.text().strip() or "items"
-            return name, self.color.name(), self.count_spin.value(), COUNT, unit
-        return name, self.color.name(), round(self.hours_spin.value() * 60), TIME, ""
+            return GoalSpec(name, self.color.name(), self.count_spin.value(), COUNT, unit, period_unit, period_count)
+        return GoalSpec(
+            name, self.color.name(), round(self.hours_spin.value() * 60), TIME, "", period_unit, period_count
+        )
 
 
 class SessionDialog(QDialog):
