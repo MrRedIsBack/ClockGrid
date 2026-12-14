@@ -27,6 +27,8 @@ leaderboard that shows when one goal is eating the time meant for another.
   "12 hours a month", "1 blog post every 2 weeks"), and its card shows how long is left.
 - **Time or count goals**: track hours ("6 hours of C++") or a number of things ("6 LeetCode problems").
   Count goals get a **+1** button (and a − to undo) instead of a timer.
+- **Timer or check-off**: press Start for live tracking, or hit ✓ afterwards to log time you spent
+  away from the desk ("did 2h of networking tonight"), including a one-click "rest of target".
 - **One timer at a time**: starting a goal stops whichever one was running. Timers keep running while the app is closed, since only the start time is stored.
 - **Drag to reorder**: grab a card and drop it where you want it; the order is saved.
 - **Fix-ups**: add, edit or delete sessions by hand for when you forget to press Start. Accidental clicks under a minute are discarded.

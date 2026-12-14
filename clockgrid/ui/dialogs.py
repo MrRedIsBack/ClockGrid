@@ -450,6 +450,125 @@ class GoalDialog(QDialog):
         )
 
 
+class LogTimeDialog(QDialog):
+    """Log time for a goal without the timer, e.g. "I did 2h of networking tonight"."""
+
+    PRESETS = [15 * 60, 30 * 60, 60 * 60, 2 * 60 * 60]
+
+    def __init__(self, parent: QWidget | None, goal: Goal, remaining: int) -> None:
+        """`remaining` is how many seconds are left on the goal's current target."""
+        super().__init__(parent)
+        self.setWindowTitle("Log time")
+        self.setMinimumWidth(440)
+        self.setStyleSheet(GOAL_DIALOG_STYLE)
+        self.goal = goal
+
+        title = QLabel(f"Log time · {goal.name}")
+        title_font = title.font()
+        title_font.setPointSizeF(title_font.pointSizeF() * 1.3)
+        title_font.setBold(True)
+        title.setFont(title_font)
+        subtitle = QLabel("Add time you spent without running the timer.")
+        subtitle.setEnabled(False)
+
+        self.hours = QSpinBox()
+        self.hours.setRange(0, 99)
+        self.hours.setSuffix(" h")
+        self.minutes = QSpinBox()
+        self.minutes.setRange(0, 59)
+        self.minutes.setSingleStep(5)
+        self.minutes.setSuffix(" min")
+        for spin in (self.hours, self.minutes):
+            spin.setMinimumHeight(32)
+            spin.setMinimumWidth(90)
+        duration_row = QHBoxLayout()
+        duration_row.addWidget(self.hours)
+        duration_row.addWidget(self.minutes)
+        duration_row.addStretch(1)
+
+        presets = QHBoxLayout()
+        presets.setSpacing(6)
+        for seconds in self.PRESETS:
+            chip = _chip(format_duration(seconds))
+            chip.clicked.connect(lambda _=False, s=seconds: self._set_seconds(s))
+            presets.addWidget(chip)
+        if remaining >= 60:
+            rest = _chip(f"Rest of target · {format_duration(remaining)}")
+            rest.setToolTip("Log exactly what's left to hit this period's target")
+            rest.clicked.connect(lambda: self._set_seconds(remaining))
+            presets.addWidget(rest)
+        presets.addStretch(1)
+
+        now = int(time.time()) // 60 * 60
+        self.end_edit = QDateTimeEdit(QDateTime.fromSecsSinceEpoch(now))
+        self.end_edit.setCalendarPopup(True)
+        self.end_edit.setDisplayFormat(DATETIME_FORMAT)
+        self.end_edit.setMaximumDateTime(QDateTime.fromSecsSinceEpoch(now + 60))
+        self.end_edit.setMinimumHeight(32)
+        self.span_label = QLabel()
+        self.span_label.setEnabled(False)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 18)
+        layout.setSpacing(6)
+        layout.addWidget(title)
+        layout.addWidget(subtitle)
+        layout.addSpacing(12)
+        layout.addWidget(_section("How long"))
+        layout.addLayout(duration_row)
+        layout.addLayout(presets)
+        layout.addSpacing(10)
+        layout.addWidget(_section("Finished at"))
+        layout.addWidget(self.end_edit)
+        layout.addWidget(self.span_label)
+        layout.addSpacing(10)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.ok_button = buttons.addButton("Log", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.ok_button.setDefault(True)
+        self.ok_button.setMinimumHeight(32)
+        self.ok_button.setStyleSheet(
+            f"QPushButton {{ background: {goal.color}; color: white; border: none;"
+            " border-radius: 6px; padding: 6px 18px; font-weight: bold; }"
+            "QPushButton:disabled { background: rgba(127, 127, 127, 0.3); color: rgba(255, 255, 255, 0.6); }"
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        for spin in (self.hours, self.minutes):
+            spin.valueChanged.connect(self._update)
+        self.end_edit.dateTimeChanged.connect(self._update)
+        self._set_seconds(remaining if 60 <= remaining <= 12 * 3600 else 3600)
+        self.hours.setFocus()
+
+    def seconds(self) -> int:
+        return self.hours.value() * 3600 + self.minutes.value() * 60
+
+    def _set_seconds(self, seconds: int) -> None:
+        minutes = max(1, round(seconds / 60))
+        self.hours.setValue(minutes // 60)
+        self.minutes.setValue(minutes % 60)
+        self._update()
+
+    def _update(self, *_args) -> None:
+        seconds = self.seconds()
+        start, end = self.values()
+        self.ok_button.setEnabled(seconds >= 60)
+        self.ok_button.setText(f"Log {format_duration(seconds)}" if seconds >= 60 else "Log")
+        self.span_label.setText(
+            f"From {QDateTime.fromSecsSinceEpoch(start).toString(DATETIME_FORMAT)}"
+            f" to {QDateTime.fromSecsSinceEpoch(end).toString('HH:mm')}"
+            if seconds >= 60
+            else "Enter at least a minute."
+        )
+
+    def values(self) -> tuple[int, int]:
+        """(start, end) timestamps of the session to add."""
+        end = self.end_edit.dateTime().toSecsSinceEpoch()
+        return end - self.seconds(), end
+
+
 class SessionDialog(QDialog):
     """Add a session by hand, or edit an existing one."""
 

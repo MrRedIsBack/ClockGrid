@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from clockgrid import periods
 from clockgrid.db import Database, Goal, target_in_base_units
 from clockgrid.ui.clock_card import CARD_MIME, CARD_WIDTH, ClockCard
-from clockgrid.ui.dialogs import DEFAULT_COLORS, GoalDialog, SessionsDialog, SettingsDialog
+from clockgrid.ui.dialogs import DEFAULT_COLORS, GoalDialog, LogTimeDialog, SessionsDialog, SettingsDialog
 from clockgrid.ui.history_tab import HistoryTab
 from clockgrid.ui.leaderboard_tab import LeaderboardTab
 from clockgrid.ui.stats_tab import StatsTab
@@ -305,6 +305,7 @@ class MainWindow(QMainWindow):
                 card.drag_finished.connect(self._finish_card_drag)
                 card.tally_added.connect(self.add_tally)
                 card.tally_undone.connect(self.undo_tally)
+                card.log_requested.connect(self.log_time)
                 self.cards[g.id] = card
         has_goals = bool(self.goals)
         self.empty_label.setVisible(not has_goals)
@@ -394,6 +395,21 @@ class MainWindow(QMainWindow):
     def add_tally(self, goal_id: int) -> None:
         self.db.add_tally(goal_id)
         self.refresh()
+
+    def log_time(self, goal_id: int) -> None:
+        """Add a session for time done without the timer, e.g. after an event."""
+        goal = self.db.goal(goal_id)
+        if goal is None:
+            return
+        start = self.db.period_start_for(goal)
+        end = self.db.period_end_for(goal, start)
+        target = target_in_base_units(goal, self.db.target_for_period(goal.id, start))
+        worked = self.db.progress_between(*day_bounds(start, end)).get(goal.id, 0)
+        dlg = LogTimeDialog(self, goal, remaining=max(0, target - worked))
+        if dlg.exec():
+            self.db.add_session(goal.id, *dlg.values())
+            self.refresh()
+            self._refresh_current_tab()
 
     def undo_tally(self, goal_id: int) -> None:
         goal = self.db.goal(goal_id)

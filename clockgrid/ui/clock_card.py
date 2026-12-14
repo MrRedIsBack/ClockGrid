@@ -117,6 +117,13 @@ def _icon(kind: str, color: QColor, size: int = 16) -> QIcon:
     elif kind == "more":
         for x in (0.25, 0.5, 0.75):
             p.drawEllipse(QPointF(s * x, s * 0.5), s * 0.08, s * 0.08)
+    elif kind == "check":
+        pen = QPen(color, s * 0.13)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolyline(QPolygonF([QPointF(s * 0.2, s * 0.52), QPointF(s * 0.42, s * 0.74), QPointF(s * 0.8, s * 0.28)]))
     elif kind in ("plus", "minus"):
         pen = QPen(color, s * 0.14)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -138,6 +145,7 @@ class ClockCard(QFrame):
     toggle_requested = Signal(int)  # start/stop a time goal's timer
     tally_added = Signal(int)  # +1 on a count goal
     tally_undone = Signal(int)  # undo the last +1 on a count goal
+    log_requested = Signal(int)  # log time for a time goal without the timer
     edit_requested = Signal(int)
     archive_requested = Signal(int)
     delete_requested = Signal(int)
@@ -208,9 +216,20 @@ class ClockCard(QFrame):
         self.undo_button.setToolTip("Undo the last one")
         self.undo_button.clicked.connect(lambda: self.tally_undone.emit(self.goal_id))
         self.undo_button.hide()
+
+        # Time goals get a button to log time done away from the timer.
+        self.log_button = QPushButton()
+        self.log_button.setObjectName("Undo")  # same round style as the undo button
+        self.log_button.setFixedSize(36, 36)
+        self.log_button.setIconSize(QSize(16, 16))
+        self.log_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.log_button.setToolTip("Log time without the timer")
+        self.log_button.clicked.connect(lambda: self.log_requested.emit(self.goal_id))
+
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
         buttons.addWidget(self.undo_button)
+        buttons.addWidget(self.log_button)
         buttons.addWidget(self.button, 1)
 
         layout = QVBoxLayout(self)
@@ -300,6 +319,7 @@ class ClockCard(QFrame):
         self.ring.set_values(progress, goal.color)
         self.undo_button.setVisible(goal.is_count)
         self.undo_button.setEnabled(goal.is_count and worked > 0)
+        self.log_button.setVisible(not goal.is_count)
 
         if goal.is_count:
             self.time_label.setText(f"{worked} / {format_amount(goal, target)}")
@@ -349,6 +369,7 @@ class ClockCard(QFrame):
             self.button.setIcon(_icon("plus" if is_count else "play", c))
             toggle = f"QPushButton#Toggle {{ {tinted} }}QPushButton#Toggle{tinted_states}"
         self.undo_button.setIcon(_icon("minus", QColor(self.palette().color(QPalette.ColorRole.WindowText))))
+        self.log_button.setIcon(_icon("check", c))
         undo = (
             "QPushButton#Undo { background: transparent; border: 1px solid rgba(127, 127, 127, 0.35);"
             " border-radius: 18px; }"
