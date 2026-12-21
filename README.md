@@ -30,6 +30,7 @@ leaderboard that shows when one goal is eating the time meant for another.
 - **Timer or check-off**: press Start for live tracking, or hit ✓ afterwards to log time you spent
   away from the desk ("did 2h of networking tonight"), including a one-click "rest of target".
 - **One timer at a time**: starting a goal stops whichever one was running. Timers keep running while the app is closed, since only the start time is stored.
+- **Keep on top**: pin a running timer as a small window that floats above your other apps.
 - **Drag to reorder**: grab a card and drop it where you want it; the order is saved.
 - **Fix-ups**: add, edit or delete sessions by hand for when you forget to press Start. Accidental clicks under a minute are discarded.
 

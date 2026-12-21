@@ -30,6 +30,7 @@ from clockgrid.ui.clock_card import CARD_MIME, CARD_WIDTH, ClockCard
 from clockgrid.ui.dialogs import DEFAULT_COLORS, GoalDialog, LogTimeDialog, SessionsDialog, SettingsDialog
 from clockgrid.ui.history_tab import HistoryTab
 from clockgrid.ui.leaderboard_tab import LeaderboardTab
+from clockgrid.ui.mini_window import MiniWindow
 from clockgrid.ui.stats_tab import StatsTab
 from clockgrid.weeks import day_bounds, format_clock, format_duration
 
@@ -186,6 +187,10 @@ class MainWindow(QMainWindow):
 
         QShortcut(QKeySequence("Ctrl+N"), self, self.add_goal)
 
+        self.mini = MiniWindow()
+        self.mini.toggle_requested.connect(self.toggle_timer)
+        self.mini.unpinned.connect(self._unpin)
+
         self.reload_goals()
         self.ticker = QTimer(self)
         self.ticker.setInterval(1000)
@@ -306,6 +311,7 @@ class MainWindow(QMainWindow):
                 card.tally_added.connect(self.add_tally)
                 card.tally_undone.connect(self.undo_tally)
                 card.log_requested.connect(self.log_time)
+                card.pin_requested.connect(self.pin_timer)
                 self.cards[g.id] = card
         has_goals = bool(self.goals)
         self.empty_label.setVisible(not has_goals)
@@ -368,6 +374,8 @@ class MainWindow(QMainWindow):
                 week_target += target
             since = running.start_ts if running and running.goal_id == goal.id else None
             self.cards[goal.id].update_state(goal, worked, target, since, now, day_bounds(start, end)[1])
+            if goal.id == self.mini.goal_id:
+                self.mini.update_state(goal, worked, target, since, now)
 
         self.week_label.setText(f"Today · {today:%A}, {today:%B} {today.day}")
         self.total_label.setText(
@@ -391,6 +399,18 @@ class MainWindow(QMainWindow):
         else:
             self.db.start_timer(goal_id)
         self.refresh()
+
+    def pin_timer(self, goal_id: int) -> None:
+        """Swap the main window for a small timer that stays on top."""
+        self.mini.open_for(goal_id, near=self)
+        self.refresh()
+        self.hide()
+
+    def _unpin(self) -> None:
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self._refresh_current_tab()
 
     def add_tally(self, goal_id: int) -> None:
         self.db.add_tally(goal_id)
@@ -436,8 +456,9 @@ class MainWindow(QMainWindow):
 
     def edit_goal(self, goal_id: int) -> None:
         goal = self.db.goal(goal_id)
-        if goal is None:
-            return
+        running = self.db.running_session()
+        if goal is None or (running and running.goal_id == goal_id):
+            return  # a goal can't be edited while its timer is running
         dlg = GoalDialog(self, goal=goal)
         if dlg.exec():
             spec = dlg.values()
