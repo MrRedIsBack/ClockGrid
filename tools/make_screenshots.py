@@ -36,7 +36,7 @@ GOALS = [
     ("Anki reviews", "#27ae60", 1 / 3, None, "day", 0.95, [7, 22], [0, 1, 2, 3, 4, 5, 6]),
     ("Side project: ClockGrid", "#bb6bd9", 8, None, "week", 0.82, [10, 14, 20], [5, 6, 6, 2]),
     ("LeetCode", "#f2994a", 6, "problems", "week", 0.8, [18, 19], [1, 3, 5, 6]),
-    ("Reading: CS:APP", "#eb5757", 12, None, "month", 0.55, [8, 22], [0, 6, 6]),
+    ("Technical reading", "#eb5757", 12, None, "month", 0.55, [8, 22], [0, 6, 6]),
 ]
 
 
