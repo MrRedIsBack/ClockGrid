@@ -29,10 +29,16 @@ leaderboard that shows when one goal is eating the time meant for another.
   Count goals get a **+1** button (and a − to undo) instead of a timer.
 - **Timer or check-off**: press Start for live tracking, or hit ✓ afterwards to log time you spent
   away from the desk ("did 2h of networking tonight"), including a one-click "rest of target".
-- **One timer at a time**: starting a goal stops whichever one was running. Timers keep running while the app is closed, since only the start time is stored.
-- **Keep on top**: pin a running timer as a small window that floats above your other apps.
+- **Pause and switch**: pause a timer and pick it up later, or start another goal and the first one
+  pauses by itself with its time intact. Timers keep running while the app is closed.
+- **Pin on top**: shrink the app to a small timer that floats above your other windows, with arrows
+  to flip between goals.
 - **Drag to reorder**: grab a card and drop it where you want it; the order is saved.
 - **Fix-ups**: add, edit or delete sessions by hand for when you forget to press Start. Accidental clicks under a minute are discarded.
+
+<p align="center">
+  <img src="docs/screenshots/pinned.png" width="270" alt="Pinned timer: progress ring with elapsed time and percentage, Pause and Stop">
+</p>
 
 ### Leaderboard
 Goals ranked by the average share of their target you actually reach per day, week or month, with a nudge towards

@@ -5,8 +5,8 @@ from __future__ import annotations
 import time
 from datetime import date
 
-from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -32,6 +32,7 @@ from clockgrid.ui.history_tab import HistoryTab
 from clockgrid.ui.leaderboard_tab import LeaderboardTab
 from clockgrid.ui.mini_window import MiniWindow
 from clockgrid.ui.stats_tab import StatsTab
+from clockgrid.ui.theme import make_icon
 from clockgrid.weeks import day_bounds, format_clock, format_duration
 
 GRID_SPACING = 16
@@ -51,7 +52,7 @@ ADD_BUTTON_MARGIN = 24
 ADD_BUTTON_STYLE = """
 QPushButton#AddGoal {
     background: palette(base); border: 1px solid rgba(127, 127, 127, 0.35);
-    border-radius: 14px; font-size: 26px; padding-bottom: 3px;
+    border-radius: 14px;
 }
 QPushButton#AddGoal:hover { background: palette(alternate-base); border-color: rgba(127, 127, 127, 0.6); }
 QPushButton#AddGoal:pressed { background: rgba(127, 127, 127, 0.25); }
@@ -119,7 +120,8 @@ class MainWindow(QMainWindow):
         self.grid_host = CardGrid(self._drag_card_to)
         self.grid = QGridLayout(self.grid_host)
         self.grid.setSpacing(GRID_SPACING)
-        self.grid.setContentsMargins(0, 0, 0, 0)
+        # Room at the bottom to scroll the last row clear of the "+" button.
+        self.grid.setContentsMargins(0, 0, 0, ADD_BUTTON_SIZE + ADD_BUTTON_MARGIN)
         self.grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
 
         self.empty_label = QLabel(
@@ -155,15 +157,19 @@ class MainWindow(QMainWindow):
         ):
             self.pages.addWidget(page)
         self.pages.currentChanged.connect(self._refresh_current_tab)
+        self.pages.currentChanged.connect(lambda index: self.add_button.setVisible(index == 0))
 
         content = QWidget()
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(28, 20, 28, 20)
         content_layout.addWidget(self.pages)
 
-        # Floating "+" in the bottom-right corner, above whatever page is shown.
-        self.add_button = QPushButton("+", content)
+        # Floating "+" in the bottom-right corner of the Goals page.
+        self.add_button = QPushButton(content)
         self.add_button.setObjectName("AddGoal")
+        self.add_button.setIcon(make_icon("plus", self.palette().color(QPalette.ColorRole.WindowText), 20))
+        self.add_button.setIconSize(QSize(20, 20))
+        self.add_button.setAccessibleName("New goal")
         self.add_button.setStyleSheet(ADD_BUTTON_STYLE)
         self.add_button.setFixedSize(ADD_BUTTON_SIZE, ADD_BUTTON_SIZE)
         self.add_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -188,7 +194,10 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+N"), self, self.add_goal)
 
         self.mini = MiniWindow()
-        self.mini.toggle_requested.connect(self.toggle_timer)
+        self.mini.start_requested.connect(self.start_timer)
+        self.mini.pause_requested.connect(self.pause_timer)
+        self.mini.stop_requested.connect(self.stop_timer)
+        self.mini.step_requested.connect(self._step_pinned)
         self.mini.unpinned.connect(self._unpin)
 
         self.reload_goals()
@@ -280,7 +289,7 @@ class MainWindow(QMainWindow):
         while self.grid.count():
             self.grid.takeAt(0)
         for i, goal in enumerate(self.goals):
-            self.grid.addWidget(self.cards[goal.id], i // columns, i % columns)
+            self.grid.addWidget(self.cards[goal.id], i // columns, i % columns, Qt.AlignmentFlag.AlignTop)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         super().resizeEvent(event)
@@ -303,7 +312,9 @@ class MainWindow(QMainWindow):
         for g in self.goals:
             if g.id not in self.cards:
                 card = ClockCard(g.id)
-                card.toggle_requested.connect(self.toggle_timer)
+                card.start_requested.connect(self.start_timer)
+                card.pause_requested.connect(self.pause_timer)
+                card.stop_requested.connect(self.stop_timer)
                 card.edit_requested.connect(self.edit_goal)
                 card.archive_requested.connect(self.archive_goal)
                 card.delete_requested.connect(self.delete_goal)
@@ -359,7 +370,8 @@ class MainWindow(QMainWindow):
             self.db.snapshot_current(today)
             self._today = today
 
-        running = self.db.running_session()
+        timers = self.db.timers(now)
+        running_goal = next((g for g in self.goals if g.id in timers and timers[g.id].running), None)
         progress_cache: dict[tuple[date, date], dict[int, int]] = {}
         week_worked = week_target = 0  # weekly timed goals only; hours, days and counts don't add up
         for goal in self.goals:
@@ -372,10 +384,11 @@ class MainWindow(QMainWindow):
             if not goal.is_count and (goal.period_unit, goal.period_count) == (periods.WEEK, 1):
                 week_worked += worked
                 week_target += target
-            since = running.start_ts if running and running.goal_id == goal.id else None
-            self.cards[goal.id].update_state(goal, worked, target, since, now, day_bounds(start, end)[1])
+            timer = timers.get(goal.id)
+            self.cards[goal.id].update_state(goal, worked, target, timer, now, day_bounds(start, end)[1])
             if goal.id == self.mini.goal_id:
-                self.mini.update_state(goal, worked, target, since, now)
+                other = running_goal.name if running_goal and running_goal.id != goal.id else None
+                self.mini.update_state(goal, worked, target, timer, other, len(self._time_goal_ids()) > 1)
 
         self.week_label.setText(f"Today · {today:%A}, {today:%B} {today.day}")
         self.total_label.setText(
@@ -384,20 +397,24 @@ class MainWindow(QMainWindow):
             else ""
         )
 
-        running_goal = next((g for g in self.goals if running and g.id == running.goal_id), None)
         if running_goal:
-            self.setWindowTitle(f"▶ {running_goal.name} {format_clock(now - running.start_ts)} – ClockGrid")
+            self.setWindowTitle(f"▶ {running_goal.name} {format_clock(timers[running_goal.id].elapsed)} – ClockGrid")
         else:
             self.setWindowTitle("ClockGrid")
 
     # ------------------------------------------------------------ actions
 
-    def toggle_timer(self, goal_id: int) -> None:
-        running = self.db.running_session()
-        if running and running.goal_id == goal_id:
-            self.db.stop_timer()
-        else:
-            self.db.start_timer(goal_id)
+    def start_timer(self, goal_id: int) -> None:
+        """Start or resume a goal's timer, pausing whichever was running."""
+        self.db.start_timer(goal_id)
+        self.refresh()
+
+    def pause_timer(self) -> None:
+        self.db.pause_timer()
+        self.refresh()
+
+    def stop_timer(self, goal_id: int) -> None:
+        self.db.stop_timer(goal_id=goal_id)
         self.refresh()
 
     def pin_timer(self, goal_id: int) -> None:
@@ -405,6 +422,16 @@ class MainWindow(QMainWindow):
         self.mini.open_for(goal_id, near=self)
         self.refresh()
         self.hide()
+
+    def _time_goal_ids(self) -> list[int]:
+        return [g.id for g in self.goals if not g.is_count]
+
+    def _step_pinned(self, step: int) -> None:
+        """Show the next or previous timer in the pinned window, in card order."""
+        ids = self._time_goal_ids()
+        if self.mini.goal_id in ids:
+            self.mini.goal_id = ids[(ids.index(self.mini.goal_id) + step) % len(ids)]
+            self.refresh()
 
     def _unpin(self) -> None:
         self.show()

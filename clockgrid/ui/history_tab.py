@@ -60,9 +60,13 @@ class HistoryTab(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.table.setWordWrap(False)
+        self.table.setShowGrid(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeaderItem(0).setTextAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
 
         self.caption = QLabel("Hit rates and streaks count finished periods only.")
         self.caption.setEnabled(False)
@@ -127,6 +131,6 @@ class HistoryTab(QWidget):
                 item = QTableWidgetItem(text)
                 if col:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if r.complete:
+                if r.complete and col == len(cells) - 1:
                     item.setBackground(HIT_TINT if r.hit else MISS_TINT)
                 self.table.setItem(row, col, item)

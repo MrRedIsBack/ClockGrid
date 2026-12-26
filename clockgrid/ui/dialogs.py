@@ -6,18 +6,18 @@ import time
 from dataclasses import dataclass
 from datetime import timedelta
 
-from PySide6.QtCore import QDateTime, Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QDateTime, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QAbstractItemView,
     QButtonGroup,
     QColorDialog,
     QComboBox,
     QDateTimeEdit,
     QDialog,
-    QDialogButtonBox,
     QDoubleSpinBox,
-    QFormLayout,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -25,7 +25,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
-    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -35,18 +34,12 @@ from PySide6.QtWidgets import (
 from clockgrid import periods
 from clockgrid.db import COUNT, TIME, Database, Goal, Session
 from clockgrid.ui.clock_card import ProgressRing
+from clockgrid.ui.theme import ACCENT, make_icon, solid_style
 from clockgrid.weeks import WEEKDAY_NAMES, format_duration, format_week_range, week_bounds
 
 DEFAULT_COLORS = ["#4f8cff", "#f2994a", "#27ae60", "#bb6bd9", "#eb5757", "#2d9cdb", "#f2c94c", "#6fcf97"]
 DATETIME_FORMAT = "ddd d MMM yyyy   HH:mm"
-
-
-def _buttons(dialog: QDialog, ok_handler) -> QDialogButtonBox:
-    box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-    box.accepted.connect(ok_handler)
-    box.rejected.connect(dialog.reject)
-    return box
-
+FIELD_HEIGHT = 34
 
 # One-click targets, suited to how often the goal repeats.
 HOUR_PRESETS = {
@@ -60,15 +53,20 @@ COUNT_PRESETS = {
     periods.MONTH: [1, 2, 4, 10, 20],
 }
 
-GOAL_DIALOG_STYLE = """
-QPushButton#Chip, QPushButton#Kind {
-    border: 1px solid rgba(127, 127, 127, 0.35); border-radius: 12px;
-    padding: 3px 12px; background: transparent;
+# The checked segment keeps the normal font weight: bold text is wider than
+# the space the button reserved for it and would be cut off.
+DIALOG_STYLE = """
+QFrame#Panel { background: palette(base); border-radius: 12px; }
+QFrame#Segmented { background: rgba(127, 127, 127, 0.13); border-radius: 9px; }
+QFrame#Segmented QPushButton { border: none; border-radius: 7px; background: transparent; padding: 0 6px; }
+QFrame#Segmented QPushButton:hover { background: rgba(127, 127, 127, 0.14); }
+QFrame#Segmented QPushButton:checked { background: rgba(127, 127, 127, 0.38); }
+QPushButton#Chip {
+    border: 1px solid rgba(127, 127, 127, 0.35); border-radius: 13px; padding: 0 10px; background: transparent;
 }
-QPushButton#Kind { padding: 6px 16px; border-radius: 14px; }
-QPushButton#Chip:hover, QPushButton#Kind:hover { background: rgba(127, 127, 127, 0.18); }
-QPushButton#Kind:checked { background: rgba(127, 127, 127, 0.32); border-color: palette(text); font-weight: bold; }
-QPushButton#Kind:disabled { color: palette(text); }
+QPushButton#Chip:hover { background: rgba(127, 127, 127, 0.18); }
+QPushButton#Secondary { background: rgba(127, 127, 127, 0.16); border: none; border-radius: 8px; padding: 0 14px; }
+QPushButton#Secondary:hover { background: rgba(127, 127, 127, 0.28); }
 """
 
 
@@ -80,11 +78,141 @@ def _section(text: str) -> QLabel:
     return label
 
 
-def _chip(text: str, object_name: str = "Chip") -> QPushButton:
+def _muted(text: str = "") -> QLabel:
+    label = QLabel(text)
+    label.setEnabled(False)
+    return label
+
+
+def _chip(text: str = "") -> QPushButton:
     chip = QPushButton(text)
-    chip.setObjectName(object_name)
+    chip.setObjectName("Chip")
+    chip.setFixedHeight(26)
     chip.setCursor(Qt.CursorShape.PointingHandCursor)
     return chip
+
+
+def _secondary(text: str) -> QPushButton:
+    button = QPushButton(text)
+    button.setObjectName("Secondary")
+    button.setFixedHeight(FIELD_HEIGHT)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    return button
+
+
+def _dialog_layout(dialog: QDialog, title: str, subtitle: str = "") -> QVBoxLayout:
+    """The margins, heading and style shared by every dialog."""
+    dialog.setStyleSheet(DIALOG_STYLE)
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(24, 20, 24, 20)
+    layout.setSpacing(6)
+    heading = QLabel(title)
+    font = heading.font()
+    font.setPointSizeF(font.pointSizeF() * 1.5)
+    font.setBold(True)
+    heading.setFont(font)
+    layout.addWidget(heading)
+    if subtitle:
+        layout.addWidget(_muted(subtitle))
+    layout.addSpacing(14)
+    return layout
+
+
+def _add_footer(dialog: QDialog, layout: QVBoxLayout, text: str, color: str = ACCENT) -> QPushButton:
+    """Add the confirm and Cancel buttons; returns the confirm button."""
+    ok = QPushButton(text)
+    ok.setFixedHeight(FIELD_HEIGHT)
+    ok.setMinimumWidth(110)
+    ok.setCursor(Qt.CursorShape.PointingHandCursor)
+    ok.setStyleSheet(solid_style("QPushButton", color, 8))
+    ok.setDefault(True)
+    cancel = _secondary("Cancel")
+    cancel.setMinimumWidth(90)
+    cancel.setAutoDefault(False)
+    cancel.clicked.connect(dialog.reject)
+    row = QHBoxLayout()
+    row.setSpacing(8)
+    row.addStretch(1)
+    row.addWidget(ok)
+    row.addWidget(cancel)
+    layout.addSpacing(16)
+    layout.addLayout(row)
+    return ok
+
+
+class Segmented(QFrame):
+    """A row of equally wide options where exactly one is chosen."""
+
+    changed = Signal()
+
+    def __init__(self, options: list[tuple[str, str]], chosen: str) -> None:
+        super().__init__()
+        self.setObjectName("Segmented")
+        self.buttons: dict[str, QPushButton] = {}
+        group = QButtonGroup(self)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(3, 3, 3, 3)
+        layout.setSpacing(2)
+        for key, text in options:
+            button = QPushButton(text)
+            button.setCheckable(True)
+            button.setAutoDefault(False)
+            button.setFixedHeight(28)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            group.addButton(button)
+            layout.addWidget(button, 1)
+            self.buttons[key] = button
+        widest = max(b.sizeHint().width() for b in self.buttons.values())
+        for button in self.buttons.values():
+            button.setMinimumWidth(widest)
+        self.buttons[chosen].setChecked(True)
+        group.buttonClicked.connect(lambda _button: self.changed.emit())
+
+    def value(self) -> str:
+        return next(key for key, button in self.buttons.items() if button.isChecked())
+
+
+class Swatch(QAbstractButton):
+    """A round colour choice; the chosen one has a ring around it."""
+
+    SIZE = 30
+
+    def __init__(self, color: str | None) -> None:
+        super().__init__()
+        self.color = color  # None shows a "+", for picking a custom colour
+        self.setCheckable(True)
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        area = QRectF(self.rect())
+        if self.color is None:
+            p.setPen(QPen(QColor(127, 127, 127), 1))
+            p.drawEllipse(area.adjusted(4, 4, -4, -4))
+            ink = self.palette().color(QPalette.ColorRole.WindowText)
+            make_icon("plus", ink, 10).paint(p, self.rect().adjusted(10, 10, -10, -10))
+        else:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(self.color))
+            p.drawEllipse(area.adjusted(4, 4, -4, -4))
+        if self.isChecked() or self.hasFocus():
+            ring = QColor(self.palette().color(QPalette.ColorRole.WindowText))
+            ring.setAlpha(255 if self.isChecked() else 110)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(ring, 2))
+            p.drawEllipse(area.adjusted(1, 1, -1, -1))
+        p.end()
+
+
+class HoursSpinBox(QDoubleSpinBox):
+    """Shows "5 h" and "2.5 h" rather than "5.00 h" and "2.50 h"."""
+
+    def textFromValue(self, value: float) -> str:  # noqa: N802 (Qt naming)
+        text = super().textFromValue(value)
+        point = self.locale().decimalPoint()
+        return text.rstrip("0").rstrip(point) if point in text else text
 
 
 @dataclass(frozen=True)
@@ -105,7 +233,8 @@ class GoalDialog(QDialog):
     """Create or edit a goal, with a live preview of its clock.
 
     A goal is either timed ("5 hours a week") or counted ("6 problems a week").
-    The kind is chosen when creating a goal and can't be changed afterwards.
+    The kind and how often it repeats are chosen when creating a goal and
+    can't be changed afterwards, so that its history stays meaningful.
     """
 
     def __init__(
@@ -113,170 +242,112 @@ class GoalDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Edit goal" if goal else "New goal")
-        self.setMinimumWidth(580)
-        self.setStyleSheet(GOAL_DIALOG_STYLE)
         self.color = QColor(goal.color if goal else default_color)
-
-        title = QLabel("Edit goal" if goal else "New goal")
-        title_font = title.font()
-        title_font.setPointSizeF(title_font.pointSizeF() * 1.5)
-        title_font.setBold(True)
-        title.setFont(title_font)
-        subtitle = QLabel("What do you want to get done, and how often?")
-        subtitle.setEnabled(False)
+        if goal:
+            subtitle = f"{'Count' if goal.is_count else 'Time'} goal · {goal.period_text}"
+        else:
+            subtitle = "What do you want to get done, and how often?"
+        layout = _dialog_layout(self, self.windowTitle(), subtitle)
 
         # Live preview of the clock
         self.preview = ProgressRing()
-        self.preview.setFixedSize(160, 160)
-        self.preview_name = QLabel()
-        self.preview_name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.preview_name.setWordWrap(True)
-        self.preview_name.setFixedWidth(160)
-        preview_font = self.preview_name.font()
-        preview_font.setBold(True)
-        self.preview_name.setFont(preview_font)
-        preview = QVBoxLayout()
+        self.preview.setFixedSize(150, 150)
+        self.preview_name = _section("")
+        self.preview_detail = _muted()
+        for label in (self.preview_name, self.preview_detail):
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setWordWrap(True)
+            label.setFixedWidth(150)
+        panel = QFrame()
+        panel.setObjectName("Panel")
+        preview = QVBoxLayout(panel)
+        preview.setContentsMargins(20, 20, 20, 20)
+        preview.setSpacing(4)
+        preview.addStretch(1)
         preview.addWidget(self.preview)
+        preview.addSpacing(8)
         preview.addWidget(self.preview_name)
+        preview.addWidget(self.preview_detail)
         preview.addStretch(1)
 
-        # Kind: time or count
-        self.time_kind = _chip("Time", "Kind")
-        self.count_kind = _chip("Count", "Kind")
-        self.time_kind.setToolTip("Track hours, e.g. 5 hours of studying a week")
-        self.count_kind.setToolTip("Track a number of things, e.g. 6 LeetCode problems a week")
-        self.kind_group = QButtonGroup(self)
-        for button in (self.time_kind, self.count_kind):
-            button.setCheckable(True)
-            self.kind_group.addButton(button)
-        is_count = bool(goal and goal.is_count)
-        (self.count_kind if is_count else self.time_kind).setChecked(True)
-        if goal:  # a goal's kind is fixed once it has history
-            self.time_kind.setEnabled(False)
-            self.count_kind.setEnabled(False)
-        kind_row = QHBoxLayout()
-        kind_row.setSpacing(6)
-        kind_row.addWidget(self.time_kind)
-        kind_row.addWidget(self.count_kind)
-        kind_row.addStretch(1)
+        self.kind = Segmented([(TIME, "Time"), (COUNT, "Count")], goal.kind if goal else TIME)
+        self.kind.buttons[TIME].setToolTip("Track hours, e.g. 5 hours of studying a week")
+        self.kind.buttons[COUNT].setToolTip("Track a number of things, e.g. 6 LeetCode problems a week")
 
-        # How often the target resets: daily, weekly, monthly or a custom length
-        self.repeat_group = QButtonGroup(self)
-        repeat_row = QHBoxLayout()
-        repeat_row.setSpacing(6)
-        self.repeat_buttons: dict[str, QPushButton] = {}
-        for key, text in [(periods.DAY, "Daily"), (periods.WEEK, "Weekly"), (periods.MONTH, "Monthly"), ("custom", "Custom")]:
-            button = _chip(text, "Kind")
-            button.setCheckable(True)
-            self.repeat_group.addButton(button)
-            self.repeat_buttons[key] = button
-            repeat_row.addWidget(button)
-        repeat_row.addStretch(1)
-        self.every_spin = QSpinBox()
-        self.every_spin.setRange(1, 365)
-        self.every_spin.setMinimumHeight(30)
-        self.every_unit = QComboBox()
-        for unit in periods.UNITS:
-            self.every_unit.addItem(f"{unit}s", unit)
-        self.every_unit.setMinimumHeight(30)
-        self.custom_row = QWidget()
-        custom_layout = QHBoxLayout(self.custom_row)
-        custom_layout.setContentsMargins(0, 0, 0, 0)
-        custom_layout.addWidget(QLabel("Every"))
-        custom_layout.addWidget(self.every_spin)
-        custom_layout.addWidget(self.every_unit)
-        custom_layout.addStretch(1)
-        unit, count = (goal.period_unit, goal.period_count) if goal else (periods.WEEK, 1)
-        self.every_spin.setValue(count if count > 1 else 2)
-        self.every_unit.setCurrentIndex(self.every_unit.findData(unit))
-        self.repeat_buttons[unit if count == 1 else "custom"].setChecked(True)
-        if goal:  # changing the period would muddle the goal's history
-            for button in self.repeat_buttons.values():
-                button.setEnabled(False)
-            self.every_spin.setEnabled(False)
-            self.every_unit.setEnabled(False)
-
-        # Name
         self.name_edit = QLineEdit(goal.name if goal else "")
         self.name_edit.setMaxLength(60)
-        self.name_edit.setMinimumHeight(32)
+        self.name_edit.setFixedHeight(FIELD_HEIGHT)
 
-        # Weekly target: hours for time goals...
-        self.hours_spin = QDoubleSpinBox()
+        # How often the target resets: daily, weekly, monthly or a custom length
+        unit, count = (goal.period_unit, goal.period_count) if goal else (periods.WEEK, 1)
+        self.repeat = Segmented(
+            [(periods.DAY, "Daily"), (periods.WEEK, "Weekly"), (periods.MONTH, "Monthly"), ("custom", "Custom")],
+            unit if count == 1 else "custom",
+        )
+        self.every_spin = QSpinBox()
+        self.every_spin.setRange(1, 365)
+        self.every_spin.setValue(count if count > 1 else 2)
+        self.every_unit = QComboBox()
+        for option in periods.UNITS:
+            self.every_unit.addItem(f"{option}s", option)
+        self.every_unit.setCurrentIndex(self.every_unit.findData(unit))
+        self.custom_row = QWidget()
+        custom_layout = QHBoxLayout(self.custom_row)
+        custom_layout.setContentsMargins(0, 2, 0, 0)
+        custom_layout.setSpacing(8)
+        custom_layout.addWidget(QLabel("Every"))
+        for field in (self.every_spin, self.every_unit):
+            field.setFixedHeight(FIELD_HEIGHT)
+            custom_layout.addWidget(field, 1)
+
+        # Target: hours for time goals...
+        self.hours_spin = HoursSpinBox()
         self.hours_spin.setRange(0.25, 9999)
         self.hours_spin.setSingleStep(0.5)
         self.hours_spin.setDecimals(2)
         self.hours_spin.setSuffix(" h")
-        self.hours_spin.setMinimumHeight(32)
-        self.hours_spin.setMinimumWidth(110)
         self.hours_spin.setValue(goal.target_minutes / 60 if goal and not goal.is_count else 5)
-        self.hours_per_day = QLabel()
-        self.hours_per_day.setEnabled(False)
-        hours_row = QHBoxLayout()
-        hours_row.addWidget(self.hours_spin)
-        hours_row.addWidget(self.hours_per_day)
-        hours_row.addStretch(1)
-        hour_presets = QHBoxLayout()
-        hour_presets.setSpacing(6)
-        self.hour_chips = [_chip("") for _ in HOUR_PRESETS[periods.WEEK]]
-        for chip in self.hour_chips:
-            chip.clicked.connect(lambda _=False, c=chip: self.hours_spin.setValue(c.property("value")))
-            hour_presets.addWidget(chip)
-        hour_presets.addStretch(1)
-        time_page = QWidget()
-        time_layout = QVBoxLayout(time_page)
-        time_layout.setContentsMargins(0, 0, 0, 0)
-        time_layout.setSpacing(6)
-        time_layout.addLayout(hours_row)
-        time_layout.addLayout(hour_presets)
-
         # ...or a number of items for count goals
         self.count_spin = QSpinBox()
         self.count_spin.setRange(1, 999)
-        self.count_spin.setMinimumHeight(32)
-        self.count_spin.setMinimumWidth(80)
         self.count_spin.setValue(goal.target_minutes if goal and goal.is_count else 5)
         self.unit_edit = QLineEdit(goal.unit if goal and goal.is_count else "")
         self.unit_edit.setPlaceholderText("problems")
         self.unit_edit.setMaxLength(24)
-        self.unit_edit.setMinimumHeight(32)
-        self.count_per_day = QLabel()
-        self.count_per_day.setEnabled(False)
-        count_row = QHBoxLayout()
-        count_row.addWidget(self.count_spin)
-        count_row.addWidget(self.unit_edit, 1)
-        count_row.addWidget(self.count_per_day)
-        count_presets = QHBoxLayout()
-        count_presets.setSpacing(6)
-        self.count_chips = [_chip("") for _ in COUNT_PRESETS[periods.WEEK]]
-        for chip in self.count_chips:
-            chip.clicked.connect(lambda _=False, c=chip: self.count_spin.setValue(c.property("value")))
-            count_presets.addWidget(chip)
-        count_presets.addStretch(1)
-        count_page = QWidget()
-        count_layout = QVBoxLayout(count_page)
-        count_layout.setContentsMargins(0, 0, 0, 0)
-        count_layout.setSpacing(6)
-        count_layout.addLayout(count_row)
-        count_layout.addLayout(count_presets)
+        for field in (self.hours_spin, self.count_spin, self.unit_edit):
+            field.setFixedHeight(FIELD_HEIGHT)
+        for field in (self.hours_spin, self.count_spin):
+            field.setFixedWidth(120)
+        self.per_day = _muted()
+        target_row = QHBoxLayout()
+        target_row.setSpacing(8)
+        target_row.addWidget(self.hours_spin)
+        target_row.addWidget(self.count_spin)
+        target_row.addWidget(self.unit_edit, 1)
+        target_row.addWidget(self.per_day)
+        self.target_spacer = QWidget()  # keeps the hint beside the hours field
+        target_row.addWidget(self.target_spacer, 1)
 
-        self.target_pages = QStackedWidget()
-        self.target_pages.addWidget(time_page)
-        self.target_pages.addWidget(count_page)
+        self.chips = [_chip() for _ in HOUR_PRESETS[periods.WEEK]]
+        chip_row = QHBoxLayout()
+        chip_row.setSpacing(6)
+        for chip in self.chips:
+            chip.setAutoDefault(False)
+            chip.clicked.connect(lambda _=False, c=chip: self._target_field().setValue(c.property("value")))
+            chip_row.addWidget(chip, 1)
 
         # Colour swatches, plus a custom colour picker
         self.swatches = QButtonGroup(self)
-        self.swatches.setExclusive(True)
         swatch_row = QHBoxLayout()
-        swatch_row.setSpacing(8)
+        swatch_row.setSpacing(6)
         for color in DEFAULT_COLORS:
-            swatch = self._swatch(color)
+            swatch = Swatch(color)
             swatch.clicked.connect(lambda _=False, c=color: self._set_color(QColor(c)))
             self.swatches.addButton(swatch)
             swatch_row.addWidget(swatch)
-        self.custom_swatch = self._swatch(None)
-        self.custom_swatch.setText("…")
+        self.custom_swatch = Swatch(None)
         self.custom_swatch.setToolTip("Pick a custom colour")
+        self.custom_swatch.setAccessibleName("Pick a custom colour")
         self.custom_swatch.clicked.connect(self._pick_custom)
         self.swatches.addButton(self.custom_swatch)
         swatch_row.addWidget(self.custom_swatch)
@@ -285,107 +356,72 @@ class GoalDialog(QDialog):
 
         fields = QVBoxLayout()
         fields.setSpacing(6)
-        fields.addWidget(_section("Type"))
-        fields.addLayout(kind_row)
-        fields.addSpacing(10)
+        if not goal:
+            fields.addWidget(_section("Type"))
+            fields.addWidget(self.kind)
+            fields.addSpacing(10)
         fields.addWidget(_section("Name"))
         fields.addWidget(self.name_edit)
         fields.addSpacing(10)
-        fields.addWidget(_section("Repeats"))
-        fields.addLayout(repeat_row)
-        fields.addWidget(self.custom_row)
-        fields.addSpacing(10)
+        if not goal:
+            fields.addWidget(_section("Repeats"))
+            fields.addWidget(self.repeat)
+            fields.addWidget(self.custom_row)
+            fields.addSpacing(10)
         self.target_title = _section("Target")
         fields.addWidget(self.target_title)
-        fields.addWidget(self.target_pages)
+        fields.addLayout(target_row)
+        fields.addLayout(chip_row)
         fields.addSpacing(10)
         fields.addWidget(_section("Colour"))
         fields.addLayout(swatch_row)
+        if goal:
+            fields.addSpacing(8)
+            note = _muted("A new target applies from the current period on. Past results keep the old one.")
+            note.setWordWrap(True)
+            fields.addWidget(note)
         fields.addStretch(1)
 
         body = QHBoxLayout()
         body.setSpacing(24)
-        body.addLayout(preview)
+        body.addWidget(panel)
         body.addLayout(fields, 1)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self.ok_button = buttons.addButton(
-            "Save changes" if goal else "Create goal", QDialogButtonBox.ButtonRole.AcceptRole
-        )
-        self.ok_button.setDefault(True)
-        self.ok_button.setMinimumHeight(32)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 18)
-        layout.setSpacing(6)
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-        layout.addSpacing(14)
         layout.addLayout(body)
-        if goal:
-            note = QLabel(
-                "A new target applies from the current period on; past periods keep their old target. "
-                "The type and how often it repeats can't be changed."
-            )
-            note.setWordWrap(True)
-            note.setEnabled(False)
-            layout.addWidget(note)
-        layout.addSpacing(10)
-        layout.addWidget(buttons)
+        self.ok_button = _add_footer(self, layout, "Save changes" if goal else "Create goal")
+        self.ok_button.clicked.connect(self.accept)
+        self.setMinimumWidth(580)
 
-        self.kind_group.buttonClicked.connect(self._update)
+        self.kind.changed.connect(self._update)
+        self.repeat.changed.connect(self._update)
         self.name_edit.textChanged.connect(self._update)
-        self.hours_spin.valueChanged.connect(self._update)
-        self.count_spin.valueChanged.connect(self._update)
         self.unit_edit.textChanged.connect(self._update)
-        self.repeat_group.buttonClicked.connect(self._update)
-        self.every_spin.valueChanged.connect(self._update)
+        for spin in (self.hours_spin, self.count_spin, self.every_spin):
+            spin.valueChanged.connect(self._update)
         self.every_unit.currentIndexChanged.connect(self._update)
         self.name_edit.setFocus()
         self._update()
 
     @property
     def is_count(self) -> bool:
-        return self.count_kind.isChecked()
+        return self.kind.value() == COUNT
 
     @property
     def period(self) -> tuple[str, int]:
         """(unit, count) of the chosen repeat, e.g. ("week", 1) or ("day", 3)."""
-        if self.repeat_buttons["custom"].isChecked():
-            return self.every_unit.currentData(), self.every_spin.value()
-        for unit in periods.UNITS:
-            if self.repeat_buttons[unit].isChecked():
-                return unit, 1
-        return periods.WEEK, 1
+        chosen = self.repeat.value()
+        return (self.every_unit.currentData(), self.every_spin.value()) if chosen == "custom" else (chosen, 1)
 
-    @staticmethod
-    def _swatch(color: str | None) -> QPushButton:
-        button = QPushButton()
-        button.setCheckable(True)
-        button.setFixedSize(28, 28)
-        button.setCursor(Qt.CursorShape.PointingHandCursor)
-        GoalDialog._paint_swatch(button, color)
-        return button
-
-    @staticmethod
-    def _paint_swatch(button: QPushButton, color: str | None) -> None:
-        fill = color or "transparent"
-        border = "rgba(127, 127, 127, 0.5)" if color is None else fill
-        button.setStyleSheet(
-            f"QPushButton {{ background: {fill}; border: 2px solid {border}; border-radius: 14px; }}"
-            "QPushButton:checked { border: 3px solid palette(text); }"
-        )
+    def _target_field(self) -> QSpinBox | QDoubleSpinBox:
+        return self.count_spin if self.is_count else self.hours_spin
 
     def _check_current_swatch(self) -> None:
-        for button, color in zip(self.swatches.buttons(), DEFAULT_COLORS):
-            if QColor(color) == self.color:
+        for button in self.swatches.buttons():
+            if button is not self.custom_swatch and QColor(button.color) == self.color:
                 button.setChecked(True)
                 return
-        self._paint_swatch(self.custom_swatch, self.color.name())
-        self.custom_swatch.setText("")
+        self.custom_swatch.color = self.color.name()
         self.custom_swatch.setChecked(True)
+        self.custom_swatch.update()
 
     def _set_color(self, color: QColor) -> None:
         self.color = color
@@ -394,8 +430,6 @@ class GoalDialog(QDialog):
     def _pick_custom(self) -> None:
         color = QColorDialog.getColor(self.color, self, "Goal colour")
         if color.isValid():
-            self._paint_swatch(self.custom_swatch, color.name())
-            self.custom_swatch.setText("")
             self._set_color(color)
         self._check_current_swatch()
 
@@ -404,40 +438,40 @@ class GoalDialog(QDialog):
         unit, count = self.period
         days = periods.approx_days(unit, count)
         per = periods.per(unit, count)
-        self.custom_row.setVisible(self.repeat_buttons["custom"].isChecked())
-        self.target_title.setText(f"Target {per}")
+        self.custom_row.setVisible(self.repeat.value() == "custom")
+        self.target_title.setText(f"{periods.describe(unit, count)} target" if count == 1 else f"Target {per}")
+
+        for field in (self.count_spin, self.unit_edit):
+            field.setVisible(self.is_count)
+        self.hours_spin.setVisible(not self.is_count)
+        self.target_spacer.setVisible(not self.is_count)
+
         # Presets scale with the period: e.g. 15m-3h for daily goals, 5h-80h for monthly ones.
         preset_unit = unit if count == 1 else (periods.MONTH if days >= 28 else periods.WEEK if days >= 7 else periods.DAY)
-        for chip, hours in zip(self.hour_chips, HOUR_PRESETS[preset_unit]):
-            chip.setProperty("value", hours)
-            chip.setText(format_duration(round(hours * 3600)))
-        for chip, n in zip(self.count_chips, COUNT_PRESETS[preset_unit]):
-            chip.setProperty("value", n)
-            chip.setText(str(n))
-        self.target_pages.setCurrentIndex(1 if self.is_count else 0)
+        for chip, value in zip(self.chips, (COUNT_PRESETS if self.is_count else HOUR_PRESETS)[preset_unit]):
+            chip.setProperty("value", value)
+            chip.setText(str(value) if self.is_count else format_duration(round(value * 3600)))
+
         if self.is_count:
             self.name_edit.setPlaceholderText("e.g. LeetCode")
             n = self.count_spin.value()
-            item = self.unit_edit.text().strip()
             self.preview.center_text = str(n)
-            self.preview_name.setText(f"{name or 'Your goal'}\n{n} {item or 'items'} {per}")
-            per_day = n / days
-            self.count_per_day.setText(
-                "" if days <= 1 else f"≈ {per_day:.1f} a day" if per_day < 10 else f"≈ {round(per_day)} a day"
-            )
+            self.preview_detail.setText(f"{n} {self.unit_edit.text().strip() or 'items'} {per}")
+            hint = f"≈ {n / days:.1f} a day" if n / days < 10 else f"≈ {round(n / days)} a day"
         else:
             self.name_edit.setPlaceholderText("e.g. C++ (learncpp.com)")
-            hours = self.hours_spin.value()
-            self.preview.center_text = format_duration(round(hours * 3600))
-            self.preview_name.setText(f"{name or 'Your goal'}\n{per}")
-            self.hours_per_day.setText("" if days <= 1 else f"≈ {format_duration(round(hours * 3600 / days))} a day")
+            seconds = round(self.hours_spin.value() * 3600)
+            self.preview.center_text = format_duration(seconds)
+            self.preview_detail.setText(f"{format_duration(seconds)} {per}")
+            hint = f"≈ {format_duration(round(seconds / days))} a day"
+        self.per_day.setText("" if days <= 1 else hint)
+        self.preview_name.setText(name or "Your goal")
         self.preview.set_values(0.65, self.color.name())
         self.ok_button.setEnabled(bool(name))
-        self.ok_button.setStyleSheet(
-            f"QPushButton {{ background: {self.color.name()}; color: white; border: none;"
-            " border-radius: 6px; padding: 6px 18px; font-weight: bold; }"
-            "QPushButton:disabled { background: rgba(127, 127, 127, 0.3); color: rgba(255, 255, 255, 0.6); }"
-        )
+        self.ok_button.setStyleSheet(solid_style("QPushButton", self.color, 8))
+        if self.isVisible():  # grow or shrink when the custom row comes and goes
+            self.layout().activate()
+            self.resize(self.width(), self.layout().totalSizeHint().height())
 
     def values(self) -> GoalSpec:
         name = self.name_edit.text().strip()
@@ -459,17 +493,8 @@ class LogTimeDialog(QDialog):
         """`remaining` is how many seconds are left on the goal's current target."""
         super().__init__(parent)
         self.setWindowTitle("Log time")
-        self.setMinimumWidth(440)
-        self.setStyleSheet(GOAL_DIALOG_STYLE)
         self.goal = goal
-
-        title = QLabel(f"Log time · {goal.name}")
-        title_font = title.font()
-        title_font.setPointSizeF(title_font.pointSizeF() * 1.3)
-        title_font.setBold(True)
-        title.setFont(title_font)
-        subtitle = QLabel("Add time you spent without running the timer.")
-        subtitle.setEnabled(False)
+        layout = _dialog_layout(self, "Log time", f"Add time to {goal.name} without running the timer.")
 
         self.hours = QSpinBox()
         self.hours.setRange(0, 99)
@@ -478,42 +503,31 @@ class LogTimeDialog(QDialog):
         self.minutes.setRange(0, 59)
         self.minutes.setSingleStep(5)
         self.minutes.setSuffix(" min")
-        for spin in (self.hours, self.minutes):
-            spin.setMinimumHeight(32)
-            spin.setMinimumWidth(90)
         duration_row = QHBoxLayout()
-        duration_row.addWidget(self.hours)
-        duration_row.addWidget(self.minutes)
-        duration_row.addStretch(1)
+        duration_row.setSpacing(8)
+        for spin in (self.hours, self.minutes):
+            spin.setFixedHeight(FIELD_HEIGHT)
+            duration_row.addWidget(spin, 1)
 
         presets = QHBoxLayout()
         presets.setSpacing(6)
-        for seconds in self.PRESETS:
-            chip = _chip(format_duration(seconds))
-            chip.clicked.connect(lambda _=False, s=seconds: self._set_seconds(s))
-            presets.addWidget(chip)
+        amounts = [(format_duration(seconds), seconds) for seconds in self.PRESETS]
         if remaining >= 60:
-            rest = _chip(f"Rest of target · {format_duration(remaining)}")
-            rest.setToolTip("Log exactly what's left to hit this period's target")
-            rest.clicked.connect(lambda: self._set_seconds(remaining))
-            presets.addWidget(rest)
-        presets.addStretch(1)
+            amounts.append((f"Rest of target · {format_duration(remaining)}", remaining))
+        for text, seconds in amounts:
+            chip = _chip(text)
+            chip.setAutoDefault(False)
+            chip.clicked.connect(lambda _=False, s=seconds: self._set_seconds(s))
+            presets.addWidget(chip, 1)
 
         now = int(time.time()) // 60 * 60
         self.end_edit = QDateTimeEdit(QDateTime.fromSecsSinceEpoch(now))
         self.end_edit.setCalendarPopup(True)
         self.end_edit.setDisplayFormat(DATETIME_FORMAT)
         self.end_edit.setMaximumDateTime(QDateTime.fromSecsSinceEpoch(now + 60))
-        self.end_edit.setMinimumHeight(32)
-        self.span_label = QLabel()
-        self.span_label.setEnabled(False)
+        self.end_edit.setFixedHeight(FIELD_HEIGHT)
+        self.span_label = _muted()
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 18)
-        layout.setSpacing(6)
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-        layout.addSpacing(12)
         layout.addWidget(_section("How long"))
         layout.addLayout(duration_row)
         layout.addLayout(presets)
@@ -521,20 +535,9 @@ class LogTimeDialog(QDialog):
         layout.addWidget(_section("Finished at"))
         layout.addWidget(self.end_edit)
         layout.addWidget(self.span_label)
-        layout.addSpacing(10)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self.ok_button = buttons.addButton("Log", QDialogButtonBox.ButtonRole.AcceptRole)
-        self.ok_button.setDefault(True)
-        self.ok_button.setMinimumHeight(32)
-        self.ok_button.setStyleSheet(
-            f"QPushButton {{ background: {goal.color}; color: white; border: none;"
-            " border-radius: 6px; padding: 6px 18px; font-weight: bold; }"
-            "QPushButton:disabled { background: rgba(127, 127, 127, 0.3); color: rgba(255, 255, 255, 0.6); }"
-        )
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        self.ok_button = _add_footer(self, layout, "Log", goal.color)
+        self.ok_button.clicked.connect(self.accept)
+        self.setMinimumWidth(440)
 
         for spin in (self.hours, self.minutes):
             spin.valueChanged.connect(self._update)
@@ -581,7 +584,8 @@ class SessionDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Edit session" if session else "Add session")
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(400)
+        layout = _dialog_layout(self, self.windowTitle())
         self.running = session is not None and session.running
 
         self.goal_combo = QComboBox()
@@ -600,17 +604,14 @@ class SessionDialog(QDialog):
         self.start_edit = self._datetime_edit(start)
         self.end_edit = self._datetime_edit(end)
 
-        form = QFormLayout()
-        form.addRow("Goal", self.goal_combo)
-        form.addRow("Start", self.start_edit)
-        if self.running:
-            form.addRow("End", QLabel("Still running – stop the timer to set an end time."))
-        else:
-            form.addRow("End", self.end_edit)
-
-        layout = QVBoxLayout(self)
-        layout.addLayout(form)
-        layout.addWidget(_buttons(self, self._accept))
+        end_field = _muted("Still running. Stop the timer to set an end time.") if self.running else self.end_edit
+        for i, (text, field) in enumerate([("Goal", self.goal_combo), ("Start", self.start_edit), ("End", end_field)]):
+            if i:
+                layout.addSpacing(10)
+            field.setFixedHeight(FIELD_HEIGHT)
+            layout.addWidget(_section(text))
+            layout.addWidget(field)
+        _add_footer(self, layout, "Save changes" if session else "Add session").clicked.connect(self._accept)
 
     @staticmethod
     def _datetime_edit(ts: int) -> QDateTimeEdit:
@@ -650,59 +651,68 @@ class SessionsDialog(QDialog):
         self.db = db
         self.week = db.current_week_start()
         self.setWindowTitle("Sessions")
-        self.resize(640, 460)
+        layout = _dialog_layout(self, "Sessions")
+        self.resize(700, 540)
 
-        prev_btn = QPushButton("◀")
-        next_btn = QPushButton("▶")
-        this_btn = QPushButton("This week")
-        for b in (prev_btn, next_btn):
-            b.setFixedWidth(36)
+        prev_btn, next_btn, this_btn = _secondary(""), _secondary(""), _secondary("This week")
+        ink = self.palette().color(QPalette.ColorRole.WindowText)
+        for b, kind, text in ((prev_btn, "left", "Previous week"), (next_btn, "right", "Next week")):
+            b.setFixedWidth(FIELD_HEIGHT)
+            b.setIcon(make_icon(kind, ink, 12))
+            b.setIconSize(QSize(12, 12))
+            b.setToolTip(text)
+            b.setAccessibleName(text)
         prev_btn.clicked.connect(lambda: self._shift(-7))
         next_btn.clicked.connect(lambda: self._shift(7))
         this_btn.clicked.connect(self._this_week)
         self.week_label = QLabel()
-        self.week_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         font = self.week_label.font()
         font.setBold(True)
         self.week_label.setFont(font)
 
         nav = QHBoxLayout()
-        nav.addWidget(prev_btn)
+        nav.setSpacing(8)
         nav.addWidget(self.week_label, 1)
-        nav.addWidget(next_btn)
         nav.addWidget(this_btn)
+        nav.addWidget(prev_btn)
+        nav.addWidget(next_btn)
 
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["Goal", "Start", "End", "Duration"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.table.horizontalHeader().setHighlightSections(False)
         self.table.verticalHeader().setVisible(False)
+        self.table.setShowGrid(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.doubleClicked.connect(self._edit)
 
-        add_btn = QPushButton("Add…")
-        edit_btn = QPushButton("Edit…")
-        delete_btn = QPushButton("Delete")
-        close_btn = QPushButton("Close")
+        add_btn, edit_btn = _secondary("Add…"), _secondary("Edit…")
+        delete_btn, close_btn = _secondary("Delete"), _secondary("Close")
+        for b in (prev_btn, next_btn, this_btn, add_btn, edit_btn, delete_btn):
+            b.setAutoDefault(False)
         add_btn.clicked.connect(self._add)
         edit_btn.clicked.connect(self._edit)
         delete_btn.clicked.connect(self._delete)
         close_btn.clicked.connect(self.accept)
-        self.total_label = QLabel()
+        self.total_label = _muted()
 
         buttons = QHBoxLayout()
+        buttons.setSpacing(8)
         buttons.addWidget(add_btn)
         buttons.addWidget(edit_btn)
         buttons.addWidget(delete_btn)
-        buttons.addStretch(1)
+        buttons.addSpacing(8)
         buttons.addWidget(self.total_label)
         buttons.addStretch(1)
         buttons.addWidget(close_btn)
 
-        layout = QVBoxLayout(self)
         layout.addLayout(nav)
+        layout.addSpacing(6)
         layout.addWidget(self.table)
+        layout.addSpacing(8)
         layout.addLayout(buttons)
         self._load()
 
@@ -726,7 +736,7 @@ class SessionsDialog(QDialog):
             duration = s.duration(now)
             total += duration
             start = QDateTime.fromSecsSinceEpoch(s.start_ts).toString(DATETIME_FORMAT)
-            end = "running" if s.running else QDateTime.fromSecsSinceEpoch(s.end_ts).toString(DATETIME_FORMAT)
+            end = "Running" if s.running else QDateTime.fromSecsSinceEpoch(s.end_ts).toString(DATETIME_FORMAT)
             cells = [names.get(s.goal_id, "?"), start, end, format_duration(duration)]
             for col, text in enumerate(cells):
                 item = QTableWidgetItem(text)
@@ -787,16 +797,16 @@ class SettingsDialog(QDialog):
     def __init__(self, parent: QWidget | None, week_start_day: int) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(340)
+        layout = _dialog_layout(self, "Settings")
         self.week_combo = QComboBox()
         self.week_combo.addItems(WEEKDAY_NAMES)
         self.week_combo.setCurrentIndex(week_start_day)
 
-        form = QFormLayout()
-        form.addRow("Week starts on", self.week_combo)
-        layout = QVBoxLayout(self)
-        layout.addLayout(form)
-        layout.addWidget(_buttons(self, self.accept))
+        self.week_combo.setFixedHeight(FIELD_HEIGHT)
+        layout.addWidget(_section("Week starts on"))
+        layout.addWidget(self.week_combo)
+        _add_footer(self, layout, "Save").clicked.connect(self.accept)
 
     def week_start_day(self) -> int:
         return self.week_combo.currentIndex()

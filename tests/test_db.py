@@ -279,3 +279,87 @@ def test_old_database_gets_period_columns(tmp_path):
     (g,) = d.goals()
     assert (g.period_unit, g.period_count) == ("week", 1)
     d.close()
+
+
+# ------------------------------------------------------- pause and resume
+
+
+def test_pause_and_resume_excludes_the_break(db):
+    a = add(db)
+    db.start_timer(a.id, now=WS)
+    db.pause_timer(now=WS + 40 * 60)
+    state = db.timers(WS + HOUR)[a.id]
+    assert (state.running, state.elapsed) == (False, 40 * 60)
+    db.start_timer(a.id, now=WS + HOUR)
+    state = db.timers(WS + HOUR + 60)[a.id]
+    assert (state.running, state.elapsed) == (True, 41 * 60)
+    db.stop_timer(now=WS + HOUR + 20 * 60)
+    assert db.timers(WS + 2 * HOUR) == {}
+    assert db.week_progress(WEEK, now=WE) == {a.id: HOUR}
+
+
+def test_switching_pauses_the_other_timer(db):
+    a, b = add(db, "Work"), add(db, "Break")
+    db.start_timer(a.id, now=WS)
+    db.start_timer(b.id, now=WS + 40 * 60)
+    db.start_timer(a.id, now=WS + HOUR)  # back after 20 minutes
+    timers = db.timers(WS + HOUR + 5 * 60)
+    assert (timers[a.id].running, timers[a.id].elapsed) == (True, 45 * 60)
+    assert (timers[b.id].running, timers[b.id].elapsed) == (False, 20 * 60)
+
+
+def test_stop_a_paused_timer_keeps_its_time(db):
+    a = add(db)
+    db.start_timer(a.id, now=WS)
+    db.pause_timer(now=WS + HOUR)
+    db.stop_timer(now=WS + 2 * HOUR, goal_id=a.id)
+    assert db.timers(WS + 2 * HOUR) == {}
+    assert db.week_progress(WEEK, now=WE) == {a.id: HOUR}
+
+
+def test_short_pieces_of_a_longer_timer_are_kept(db):
+    a = add(db)
+    for i in range(3):  # three 30-second pieces
+        db.start_timer(a.id, now=WS + i * 100)
+        db.pause_timer(now=WS + i * 100 + 30)
+    db.stop_timer(now=WS + 400, goal_id=a.id)
+    assert db.week_progress(WEEK, now=WE) == {a.id: 90}
+
+
+def test_short_paused_timer_is_discarded_on_stop(db):
+    a = add(db)
+    db.start_timer(a.id, now=WS)
+    db.pause_timer(now=WS + 20)
+    assert db.stop_timer(now=WS + 60, goal_id=a.id) is None
+    assert db.sessions_between(WS, WE, now=WE) == []
+
+
+def test_timer_left_paused_counts_as_stopped(db):
+    a = add(db)
+    db.start_timer(a.id, now=WS)
+    db.pause_timer(now=WS + HOUR)
+    assert db.timers(WS + 20 * HOUR) == {}
+    db.start_timer(a.id, now=WS + 20 * HOUR)
+    assert db.timers(WS + 21 * HOUR)[a.id].elapsed == HOUR  # a fresh timer
+    assert db.week_progress(WEEK, now=WS + 21 * HOUR) == {a.id: 2 * HOUR}
+
+
+def test_paused_timer_survives_reopening(tmp_path):
+    d = Database(tmp_path / "t.db")
+    a = add(d)
+    d.start_timer(a.id, now=WS)
+    d.pause_timer(now=WS + HOUR)
+    d.close()
+    d = Database(tmp_path / "t.db")
+    assert d.timers(WS + 2 * HOUR)[a.id].elapsed == HOUR
+    d.delete_goal(a.id)
+    assert d.timers(WS + 2 * HOUR) == {}
+    d.close()
+
+
+def test_timer_running_before_an_upgrade_is_recognised(db):
+    a = add(db)  # older versions stored only the open session
+    db.conn.execute("INSERT INTO sessions (goal_id, start_ts) VALUES (?, ?)", (a.id, WS))
+    assert db.timers(WS + HOUR)[a.id].elapsed == HOUR
+    db.pause_timer(now=WS + HOUR)
+    assert db.timers(WS + 2 * HOUR)[a.id].elapsed == HOUR

@@ -1,9 +1,9 @@
-"""A single goal's clock: a progress ring, its time, and a start/stop button."""
+"""A single goal's clock: a progress ring, its time, and its buttons."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QDrag, QFont, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QMimeData, QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QDrag, QFont, QIcon, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -19,10 +19,11 @@ from PySide6.QtWidgets import (
 )
 
 from clockgrid import periods
-from clockgrid.db import Goal, format_amount
+from clockgrid.db import Goal, TimerState, format_amount
+from clockgrid.ui.theme import CONTROL_HEIGHT, TimerButtons, make_icon, round_button, tinted_style
 from clockgrid.weeks import format_clock, format_duration
 
-CARD_WIDTH = 240
+CARD_WIDTH = 250
 CARD_MIME = "application/x-clockgrid-goal"
 
 
@@ -37,6 +38,7 @@ class ProgressRing(QWidget):
         self._progress = 0.0
         self._color = QColor("#4f8cff")
         self.center_text: str | None = None  # shown instead of the percentage when set
+        self.sub_text: str | None = None  # smaller line under the centre text
         self.setMinimumSize(150, 150)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
@@ -85,103 +87,27 @@ class ProgressRing(QWidget):
             label = f"{round(self._progress * 100)}%"
             if self._progress >= 1.0:
                 label += " ✓"
-        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+        if self.sub_text is None:
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+        else:
+            p.drawText(rect.translated(0, -side * 0.07), Qt.AlignmentFlag.AlignCenter, label)
+            font.setPixelSize(max(11, int(side / 11)))
+            p.setFont(font)
+            muted = QColor(self.palette().color(QPalette.ColorRole.WindowText))
+            muted.setAlpha(170)
+            p.setPen(muted)
+            p.drawText(rect.translated(0, side * 0.11), Qt.AlignmentFlag.AlignCenter, self.sub_text)
         p.end()
 
 
-def make_icon(kind: str, color: QColor, size: int = 16) -> QIcon:
-    """Small crisp icons drawn in code: play, stop, edit (pencil) and more (dots)."""
-    scale = 2
-    pix = QPixmap(size * scale, size * scale)
-    pix.setDevicePixelRatio(scale)
-    pix.fill(Qt.GlobalColor.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    s = float(size)
-    p.setPen(Qt.PenStyle.NoPen)
-    p.setBrush(color)
-    if kind == "play":
-        pen = QPen(color, s * 0.1)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.drawPolygon(QPolygonF([QPointF(s * 0.3, s * 0.2), QPointF(s * 0.3, s * 0.8), QPointF(s * 0.8, s * 0.5)]))
-    elif kind == "stop":
-        p.drawRoundedRect(QRectF(s * 0.24, s * 0.24, s * 0.52, s * 0.52), s * 0.1, s * 0.1)
-    elif kind == "edit":
-        pen = QPen(color, s * 0.13)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        p.setPen(pen)
-        p.drawLine(QPointF(s * 0.36, s * 0.64), QPointF(s * 0.78, s * 0.22))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawPolygon(QPolygonF([QPointF(s * 0.16, s * 0.84), QPointF(s * 0.22, s * 0.6), QPointF(s * 0.4, s * 0.78)]))
-    elif kind == "more":
-        for x in (0.25, 0.5, 0.75):
-            p.drawEllipse(QPointF(s * x, s * 0.5), s * 0.08, s * 0.08)
-    elif kind == "check":
-        pen = QPen(color, s * 0.13)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPolyline(QPolygonF([QPointF(s * 0.2, s * 0.52), QPointF(s * 0.42, s * 0.74), QPointF(s * 0.8, s * 0.28)]))
-    elif kind in ("pin", "unpin"):  # a window with an arrow into, or out of, its corner
-        pen = QPen(color, s * 0.09)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(QRectF(s * 0.12, s * 0.12, s * 0.76, s * 0.76), s * 0.14, s * 0.14)
-        inner, outer = QPointF(s * 0.34, s * 0.66), QPointF(s * 0.66, s * 0.34)
-        p.drawLine(inner, outer)
-        tip, back = (outer, -1) if kind == "pin" else (inner, 1)
-        p.drawLine(tip, QPointF(tip.x() + back * s * 0.22, tip.y()))
-        p.drawLine(tip, QPointF(tip.x(), tip.y() - back * s * 0.22))
-    elif kind in ("plus", "minus"):
-        pen = QPen(color, s * 0.14)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        p.setPen(pen)
-        p.drawLine(QPointF(s * 0.22, s * 0.5), QPointF(s * 0.78, s * 0.5))
-        if kind == "plus":
-            p.drawLine(QPointF(s * 0.5, s * 0.22), QPointF(s * 0.5, s * 0.78))
-    p.end()
-    return QIcon(pix)
-
-
-def _text_on(color: QColor) -> str:
-    """Black or white, whichever reads better on the given background."""
-    luminance = 0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()
-    return "#1a1a1a" if luminance > 165 else "#ffffff"
-
-
-def style_toggle_button(button: QPushButton, color: QColor, running: bool, is_count: bool = False) -> str:
-    """Set the main button's text and icon, and return the stylesheet for it:
-    tinted with the goal's colour when idle, solid while the timer runs."""
-    if running:
-        text = _text_on(color)
-        button.setText(" Stop")
-        button.setIcon(make_icon("stop", QColor(text)))
-        return (
-            f"QPushButton#Toggle {{ background: {color.name()}; color: {text}; border: 1px solid {color.name()};"
-            " border-radius: 18px; font-weight: bold; }"
-            f"QPushButton#Toggle:hover {{ background: {color.darker(112).name()}; }}"
-        )
-    button.setText(" Add 1" if is_count else " Start")
-    button.setIcon(make_icon("plus" if is_count else "play", color))
-    rgb = f"{color.red()}, {color.green()}, {color.blue()}"
-    return (
-        f"QPushButton#Toggle {{ background: rgba({rgb}, 0.14); color: palette(text);"
-        f" border: 1px solid rgba({rgb}, 0.55); border-radius: 18px; font-weight: bold; }}"
-        f"QPushButton#Toggle:hover {{ background: rgba({rgb}, 0.26); }}"
-        f"QPushButton#Toggle:pressed {{ background: rgba({rgb}, 0.36); }}"
-    )
-
-
 class ClockCard(QFrame):
-    toggle_requested = Signal(int)  # start/stop a time goal's timer
+    start_requested = Signal(int)  # start or resume a time goal's timer
+    pause_requested = Signal()
+    stop_requested = Signal(int)
     tally_added = Signal(int)  # +1 on a count goal
     tally_undone = Signal(int)  # undo the last +1 on a count goal
     log_requested = Signal(int)  # log time for a time goal without the timer
-    pin_requested = Signal(int)  # show the running timer in a small always-on-top window
+    pin_requested = Signal(int)  # show the timer in a small always-on-top window
     edit_requested = Signal(int)
     archive_requested = Signal(int)
     delete_requested = Signal(int)
@@ -197,6 +123,7 @@ class ClockCard(QFrame):
         self.setCursor(Qt.CursorShape.OpenHandCursor)  # hints that cards can be dragged
         self.setObjectName("ClockCard")
         self.setFixedWidth(CARD_WIDTH)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)  # don't stretch in tall windows
 
         self.name_label = QLabel()
         self.name_label.setWordWrap(True)
@@ -204,9 +131,8 @@ class ClockCard(QFrame):
         name_font.setPointSizeF(name_font.pointSizeF() * 1.25)
         name_font.setBold(True)
         self.name_label.setFont(name_font)
-        # Room for two lines, so rings line up whether or not a name wraps.
-        self.name_label.setFixedHeight(self.name_label.fontMetrics().lineSpacing() * 2 + 2)
-        self.name_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.name_label.setMinimumHeight(28)
+        self.name_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         ink = QColor(self.palette().color(QPalette.ColorRole.WindowText))
         ink.setAlpha(190)
@@ -218,14 +144,26 @@ class ClockCard(QFrame):
         self.menu.aboutToShow.connect(self._update_menu)
         more_button.setMenu(self.menu)
 
-        header = QHBoxLayout()
-        header.setSpacing(2)
-        header.addWidget(self.name_label, 1)
-        header.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignTop)
-        header.addWidget(more_button, 0, Qt.AlignmentFlag.AlignTop)
+        title = QHBoxLayout()
+        title.setSpacing(2)
+        title.addWidget(self.name_label, 1)
+        title.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignTop)
+        title.addWidget(more_button, 0, Qt.AlignmentFlag.AlignTop)
 
         self.period_label = QLabel()  # e.g. "Weekly · 3 days left"
         self.period_label.setEnabled(False)
+
+        # Tall enough for a two-line name, so rings line up across cards.
+        header = QWidget()
+        header.setFixedHeight(
+            self.name_label.fontMetrics().lineSpacing() * 2 + self.period_label.fontMetrics().lineSpacing() + 6
+        )
+        header_layout = QVBoxLayout(header)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(0)
+        header_layout.addLayout(title)
+        header_layout.addWidget(self.period_label)
+        header_layout.addStretch(1)
 
         self.ring = ProgressRing()
 
@@ -239,54 +177,39 @@ class ClockCard(QFrame):
         self.detail_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.detail_label.setEnabled(False)  # greyed-out secondary text
 
-        self.button = QPushButton("Start")
-        self.button.setObjectName("Toggle")
-        self.button.setFixedHeight(36)
-        self.button.setIconSize(QSize(14, 14))
-        self.button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.button.clicked.connect(self._main_clicked)
-
-        # Count goals get a small undo button beside "+1".
-        self.undo_button = QPushButton()
-        self.undo_button.setObjectName("Undo")
-        self.undo_button.setFixedSize(36, 36)
-        self.undo_button.setIconSize(QSize(14, 14))
-        self.undo_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.undo_button.setToolTip("Undo the last one")
-        self.undo_button.clicked.connect(lambda: self.tally_undone.emit(self.goal_id))
-        self.undo_button.hide()
-
-        # Time goals get a button to log time done away from the timer.
-        self.log_button = QPushButton()
-        self.log_button.setObjectName("Undo")  # same round style as the undo button
-        self.log_button.setFixedSize(36, 36)
-        self.log_button.setIconSize(QSize(16, 16))
-        self.log_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.log_button.setToolTip("Log time without the timer")
+        # Time goals: log time by hand, the timer, and pin it on top.
+        self.log_button = round_button("Log time without the timer")
         self.log_button.clicked.connect(lambda: self.log_requested.emit(self.goal_id))
-
-        # While the timer runs, it can be pinned on top of other windows.
-        self.pin_button = QPushButton()
-        self.pin_button.setObjectName("Undo")
-        self.pin_button.setFixedSize(36, 36)
-        self.pin_button.setIconSize(QSize(16, 16))
-        self.pin_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.pin_button.setToolTip("Keep on top")
+        self.timer_buttons = TimerButtons()
+        self.timer_buttons.started.connect(lambda: self.start_requested.emit(self.goal_id))
+        self.timer_buttons.paused.connect(self.pause_requested)
+        self.timer_buttons.stopped.connect(lambda: self.stop_requested.emit(self.goal_id))
+        self.pin_button = round_button("Pin on top of other windows")
         self.pin_button.clicked.connect(lambda: self.pin_requested.emit(self.goal_id))
-        self.pin_button.hide()
+
+        # Count goals: undo and "+1".
+        self.undo_button = round_button("Undo the last one")
+        self.undo_button.setIcon(make_icon("minus", self.palette().color(QPalette.ColorRole.WindowText)))
+        self.undo_button.clicked.connect(lambda: self.tally_undone.emit(self.goal_id))
+        self.add_button = QPushButton(" Add 1")
+        self.add_button.setObjectName("Add")
+        self.add_button.setFixedHeight(CONTROL_HEIGHT)
+        self.add_button.setIconSize(QSize(12, 12))
+        self.add_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.add_button.clicked.connect(lambda: self.tally_added.emit(self.goal_id))
 
         buttons = QHBoxLayout()
         buttons.setSpacing(8)
         buttons.addWidget(self.undo_button)
+        buttons.addWidget(self.add_button, 1)
         buttons.addWidget(self.log_button)
-        buttons.addWidget(self.button, 1)
+        buttons.addWidget(self.timer_buttons, 1)
         buttons.addWidget(self.pin_button)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 14)
         layout.setSpacing(6)
-        layout.addLayout(header)
-        layout.addWidget(self.period_label)
+        layout.addWidget(header)
         layout.addWidget(self.ring)
         layout.addWidget(self.time_label)
         layout.addWidget(self.detail_label)
@@ -344,6 +267,7 @@ class ClockCard(QFrame):
     def _build_menu(self) -> QMenu:
         menu = QMenu(self)
         self.edit_action = menu.addAction("Edit goal…", lambda: self.edit_requested.emit(self.goal_id))
+        self.log_action = menu.addAction("Log time…", lambda: self.log_requested.emit(self.goal_id))
         menu.addAction("Archive", lambda: self.archive_requested.emit(self.goal_id))
         menu.addSeparator()
         menu.addAction("Delete…", lambda: self.delete_requested.emit(self.goal_id))
@@ -351,31 +275,30 @@ class ClockCard(QFrame):
 
     def _update_menu(self) -> None:
         self.edit_action.setEnabled(not self._running)
-
-    def _main_clicked(self) -> None:
-        if self._is_count:
-            self.tally_added.emit(self.goal_id)
-        else:
-            self.toggle_requested.emit(self.goal_id)
+        self.log_action.setVisible(not self._is_count)
 
     def update_state(
-        self, goal: Goal, worked: int, target: int, running_since: int | None, now: int, period_end_ts: int
+        self, goal: Goal, worked: int, target: int, timer: TimerState | None, now: int, period_end_ts: int
     ) -> None:
         """`worked` and `target` are for the goal's current period, in its base
         unit: seconds for a time goal, items for a count goal."""
         self._is_count = goal.is_count
         progress = worked / target if target else 0.0
-        running = self._running = running_since is not None
+        running = self._running = bool(timer and timer.running)
+        paused = bool(timer and not timer.running)
         self.edit_button.setEnabled(not running)
-        self.edit_button.setToolTip("Stop the timer to edit this goal" if running else "Edit goal")
-        self.pin_button.setVisible(running)
+        self.edit_button.setToolTip("Pause or stop the timer to edit this goal" if running else "Edit goal")
 
         self.name_label.setText(goal.name)
         self.period_label.setText(f"{goal.period_text} · {periods.time_left(period_end_ts, now)}")
         self.ring.set_values(progress, goal.color)
-        self.undo_button.setVisible(goal.is_count)
-        self.undo_button.setEnabled(goal.is_count and worked > 0)
-        self.log_button.setVisible(not goal.is_count)
+        for widget in (self.undo_button, self.add_button):
+            widget.setVisible(goal.is_count)
+        for widget in (self.timer_buttons, self.pin_button):
+            widget.setVisible(not goal.is_count)
+        # Pause and Stop need the room; "Log time" stays in the menu.
+        self.log_button.setVisible(not goal.is_count and timer is None)
+        self.undo_button.setEnabled(worked > 0)
 
         if goal.is_count:
             self.time_label.setText(f"{worked} / {format_amount(goal, target)}")
@@ -386,37 +309,30 @@ class ClockCard(QFrame):
                 self.detail_label.setText(f"{target - worked} to go")
         else:
             self.time_label.setText(f"{format_duration(worked)} / {format_duration(target)}")
-            if running:
-                self.detail_label.setText(f"● Running  {format_clock(now - running_since)}")
+            if timer:
+                self.detail_label.setText(f"{'Running' if running else 'Paused'} · {format_clock(timer.elapsed)}")
             elif worked >= target:
                 over = worked - target
                 self.detail_label.setText(f"Goal hit · {format_duration(over)} over" if over >= 60 else "Goal hit")
             else:
                 self.detail_label.setText(f"{format_duration(target - worked)} to go")
 
-        self._apply_style(goal.color, running, goal.is_count)
+        self.timer_buttons.set_state(goal.color, running, paused)
+        self._apply_style(goal.color, running)
 
-    def _apply_style(self, color: str, running: bool, is_count: bool) -> None:
-        key = (color, running, is_count)
+    def _apply_style(self, color: str, running: bool) -> None:
+        key = (color, running)
         if key == self._style_key:
             return
         self._style_key = key
-        c = QColor(color)
-        toggle = style_toggle_button(self.button, c, running, is_count)
-        self.undo_button.setIcon(make_icon("minus", QColor(self.palette().color(QPalette.ColorRole.WindowText))))
-        self.log_button.setIcon(make_icon("check", c))
-        self.pin_button.setIcon(make_icon("pin", c))
-        undo = (
-            "QPushButton#Undo { background: transparent; border: 1px solid rgba(127, 127, 127, 0.35);"
-            " border-radius: 18px; }"
-            "QPushButton#Undo:hover { background: rgba(127, 127, 127, 0.2); }"
-            "QPushButton#Undo:disabled { border-color: rgba(127, 127, 127, 0.15); }"
-        )
-        border = f"2px solid {color}" if running else "1px solid rgba(127, 127, 127, 0.25)"
+        self.log_button.setIcon(make_icon("check", color))
+        self.pin_button.setIcon(make_icon("pin", color))
+        self.add_button.setIcon(make_icon("plus", color, 12))
+        # Same border width either way, so nothing shifts when a timer starts.
+        border = color if running else "rgba(127, 127, 127, 0.18)"
         self.setStyleSheet(
-            f"#ClockCard {{ background: palette(base); border: {border}; border-radius: 12px; }}"
-            + toggle
-            + undo
+            f"#ClockCard {{ background: palette(base); border: 2px solid {border}; border-radius: 12px; }}"
+            + tinted_style("#Add", color)
             + "QToolButton { border: none; border-radius: 6px; background: transparent; }"
             "QToolButton:hover { background: rgba(127, 127, 127, 0.22); }"
             "QToolButton::menu-indicator { image: none; width: 0; }"

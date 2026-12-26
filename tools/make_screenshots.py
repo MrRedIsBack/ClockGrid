@@ -119,6 +119,14 @@ def main() -> None:
     capture(app, window, 1, "leaderboard", 520)
     capture(app, window, 2, "history", 700)
     capture(app, window, 3, "stats", 1380)
+
+    window.nav.button(0).click()
+    window.mini.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    window.pin_timer(window.goals[0].id)
+    for _ in range(10):
+        app.processEvents()
+    window.mini.grab().save(str(OUT / "pinned.png"))
+    window.mini.close()
     window.close()
     db.close()
 

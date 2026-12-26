@@ -20,6 +20,7 @@ a target later does not rewrite how past periods are judged.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
@@ -77,6 +78,7 @@ CREATE TABLE IF NOT EXISTS settings (
 
 
 MIN_SESSION_SECONDS = 60
+PAUSE_EXPIRY_SECONDS = 12 * 3600
 TIME = "time"
 COUNT = "count"
 
@@ -153,6 +155,13 @@ class Session:
     def duration(self, now: int | None = None) -> int:
         end = self.end_ts if self.end_ts is not None else (now if now is not None else _now())
         return max(0, end - self.start_ts)
+
+
+@dataclass(frozen=True)
+class TimerState:
+    goal_id: int
+    running: bool  # False while paused
+    elapsed: int  # seconds, not counting breaks
 
 
 def _goal(row: sqlite3.Row) -> Goal:
@@ -323,9 +332,7 @@ class Database:
     def set_archived(self, goal_id: int, archived: bool, now: int | None = None) -> None:
         with self.conn:
             if archived:
-                running = self.running_session()
-                if running and running.goal_id == goal_id:
-                    self._stop(running, now)
+                self._finish(goal_id, now if now is not None else _now())
             self.conn.execute(
                 "UPDATE goals SET archived = ? WHERE id = ?", (int(archived), goal_id)
             )
@@ -441,38 +448,107 @@ class Database:
         ).fetchone()
         return _session(row) if row else None
 
-    def _stop(self, session: Session, now: int | None) -> None:
-        """End a running session. Ones under a minute are treated as
+    # ------------------------------------------------------------- timers
+    #
+    # A timer is one or more sessions: pausing ends the current session and
+    # resuming starts another, so breaks are never counted. Which sessions
+    # belong to each goal's unfinished timer is kept in the "timers" setting.
+
+    def _timer_sessions(self) -> dict[int, list[Session]]:
+        """Existing sessions of each unfinished timer, running or paused."""
+        saved = json.loads(self.get_setting("timers", "{}"))
+        out: dict[int, list[Session]] = {}
+        for key, ids in saved.items():
+            sessions = [s for s in map(self.session, ids) if s and s.goal_id == int(key)]
+            if sessions:
+                out[int(key)] = sessions
+        running = self.running_session()
+        if running and running not in out.get(running.goal_id, []):
+            out.setdefault(running.goal_id, []).append(running)
+        return out
+
+    def _save_timers(self, timers: dict[int, list[Session]]) -> None:
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('timers', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (json.dumps({gid: [s.id for s in sessions] for gid, sessions in timers.items()}),),
+        )
+
+    def timers(self, now: int | None = None) -> dict[int, TimerState]:
+        """Running and paused timers by goal id. At most one is running.
+        A timer left paused for long enough counts as stopped."""
+        now = now if now is not None else _now()
+        out = {}
+        for goal_id, sessions in self._timer_sessions().items():
+            running = any(s.running for s in sessions)
+            if running or now - max(s.end_ts for s in sessions) <= PAUSE_EXPIRY_SECONDS:
+                out[goal_id] = TimerState(goal_id, running, sum(s.duration(now) for s in sessions))
+        return out
+
+    def _end_running(self, now: int) -> None:
+        running = self.running_session()
+        if running and now > running.start_ts:
+            self.conn.execute("UPDATE sessions SET end_ts = ? WHERE id = ?", (now, running.id))
+        elif running:
+            self.conn.execute("DELETE FROM sessions WHERE id = ?", (running.id,))
+
+    def _finish(self, goal_id: int, now: int) -> None:
+        """Stop a goal's timer. Timers under a minute in total are treated as
         accidental clicks and discarded."""
-        end = max(now if now is not None else _now(), session.start_ts)
-        if end - session.start_ts < MIN_SESSION_SECONDS:
-            self.conn.execute("DELETE FROM sessions WHERE id = ?", (session.id,))
-        else:
-            self.conn.execute("UPDATE sessions SET end_ts = ? WHERE id = ?", (end, session.id))
+        state = self.timers(now).get(goal_id)
+        if state is None:
+            return
+        timers = self._timer_sessions()
+        if state.running:
+            self._end_running(now)
+        if state.elapsed < MIN_SESSION_SECONDS:
+            self.conn.executemany("DELETE FROM sessions WHERE id = ?", [(s.id,) for s in timers[goal_id]])
+        del timers[goal_id]
+        self._save_timers(timers)
 
     def start_timer(self, goal_id: int, now: int | None = None) -> Session:
-        """Start timing a goal. Any other running timer is stopped first."""
+        """Start or resume timing a goal. Any other running timer is paused."""
         now = now if now is not None else _now()
         with self.conn:
             running = self.running_session()
             if running and running.goal_id == goal_id:
                 return running
             if running:
-                self._stop(running, now)
+                if self.timers(now)[running.goal_id].elapsed < MIN_SESSION_SECONDS:
+                    self._finish(running.goal_id, now)
+                else:
+                    self._save_timers(self._timer_sessions())
+                    self._end_running(now)
+            alive = self.timers(now)
+            timers = {gid: sessions for gid, sessions in self._timer_sessions().items() if gid in alive}
             cur = self.conn.execute(
                 "INSERT INTO sessions (goal_id, start_ts) VALUES (?, ?)", (goal_id, now)
             )
-        return Session(id=cur.lastrowid, goal_id=goal_id, start_ts=now, end_ts=None)
+            session = Session(id=cur.lastrowid, goal_id=goal_id, start_ts=now, end_ts=None)
+            timers[goal_id] = [*timers.get(goal_id, []), session]
+            self._save_timers(timers)
+        return session
 
-    def stop_timer(self, now: int | None = None) -> Session | None:
-        """Stop the running timer. Returns the finished session, or None if
-        nothing was running or the session was too short to keep."""
+    def pause_timer(self, now: int | None = None) -> None:
+        """Pause the running timer; start_timer() on the same goal resumes it."""
         with self.conn:
-            running = self.running_session()
-            if running is None:
-                return None
-            self._stop(running, now)
-        return self.session(running.id)
+            self._save_timers(self._timer_sessions())
+            self._end_running(now if now is not None else _now())
+
+    def stop_timer(self, now: int | None = None, goal_id: int | None = None) -> Session | None:
+        """Stop a goal's running or paused timer (default: the running one).
+        Returns its last session, or None if there was nothing to stop or it
+        was too short to keep."""
+        now = now if now is not None else _now()
+        with self.conn:
+            if goal_id is None:
+                running = self.running_session()
+                if running is None:
+                    return None
+                goal_id = running.goal_id
+            sessions = self._timer_sessions().get(goal_id, [])
+            self._finish(goal_id, now)
+        return self.session(sessions[-1].id) if sessions else None
 
     def session(self, session_id: int) -> Session | None:
         row = self.conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
